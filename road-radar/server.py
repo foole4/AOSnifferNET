@@ -30,10 +30,19 @@ class Capture:
             return dict(self.state)
 
     def accept(self, line):
-        match = LINE.match(line.strip())
+        line = line.strip()
+        match = LINE.match(line)
         if not match:
-            if "error while listening" in line.lower():
-                self.update(status=line.strip()[:240])
+            if line.startswith(("Error while listening for devices:", "Unhandled Exception:",
+                                "[ERROR] FATAL UNHANDLED EXCEPTION:")):
+                self.update(status=line[:240])
+            elif line.startswith("Open physical device:"):
+                with self.lock:
+                    status = self.state["status"]
+                    if status.startswith("Сниффер запущен"):
+                        self.state["status"] = "Сниффер пытается открыть сетевой адаптер · ожидаем Join"
+            elif line.startswith(("[ServerRegion]", "[onLogin]")) and not self.snapshot()["zone"]:
+                self.update(status="Игровой трафик обнаружен · ожидаем Join")
             return
         kind, event, payload = match.groups()
         try:
@@ -41,20 +50,35 @@ class Capture:
             pos = data.get("pos")
             if (not isinstance(pos, list) or len(pos) != 2 or
                     not all(type(value) in (float, int) and math.isfinite(value) for value in pos)):
+                print(f"[radar] {event}: missing or invalid coordinates", flush=True)
                 return
             if event == "Join" and kind == "onResponse":
-                zone = str(data.get("cluster", "")).strip()
+                zone = str(data.get("cluster") or "").strip()
                 if zone:
                     self.update(zone=zone, pos=pos, updated=time.time(), status="Join")
-            elif event == "Move" and kind == "onRequest" and self.snapshot()["zone"]:
-                self.update(pos=pos, updated=time.time(), status="Move")
+                else:
+                    print("[radar] Join: missing zone", flush=True)
+            elif event == "Move" and kind == "onRequest":
+                if self.snapshot()["zone"]:
+                    self.update(pos=pos, updated=time.time(), status="Move")
+                else:
+                    self.update(status="Сниффер получает Move · ожидаем Join для определения зоны")
         except (ValueError, TypeError, AttributeError, OverflowError):
-            return
+            print(f"[radar] Could not read {event} from sniffer output", flush=True)
 
     def read(self, child):
+        previous = None
         for line in child.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            if line != previous:
+                print(f"[sniffer] {line}", flush=True)
+            previous = line
             self.accept(line)
-        self.update(status=f"Сниффер завершился (код {child.wait()})")
+        code = child.wait()
+        print(f"[radar] Sniffer exited with code {code}", flush=True)
+        self.update(status=f"Сниффер завершился (код {code}) · см. окно start.bat")
 
 
 def handler_for(catalog, capture):
@@ -121,10 +145,17 @@ def main():
                 capture.update(zone="0201", pos=[40, 60], status="Демо · тестовая позиция")
             else:
                 exe = args.sniffer.resolve()
-                child = subprocess.Popen([str(exe)], cwd=exe.parent, stdout=subprocess.PIPE,
-                                         stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                                         errors="replace")
-                threading.Thread(target=capture.read, args=(child,), daemon=True).start()
+                try:
+                    child = subprocess.Popen([str(exe)], cwd=exe.parent, stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                             errors="replace")
+                except OSError as error:
+                    print(f"[radar] Could not start {exe}: {error}", flush=True)
+                    capture.update(status=f"Ошибка запуска сниффера: {error}")
+                else:
+                    print(f"[radar] Started sniffer (PID {child.pid}): {exe}", flush=True)
+                    capture.update(status=f"Сниффер запущен (PID {child.pid}) · ожидаем Join")
+                    threading.Thread(target=capture.read, args=(child,), daemon=True).start()
             address = f"http://127.0.0.1:{server.server_port}"
             print(f"Albion Road Radar: {address}", flush=True)
             if not args.no_browser:
