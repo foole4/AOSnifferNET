@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from calibration import GuidedCalibration
@@ -55,13 +57,31 @@ def project(point, player, origin, settings):
             origin[1] - vertical * sy)
 
 
-def poll_state(address, messages, stopped):
+def poll_state(address, messages, stopped, include_roads=False):
+    map_zone = None
+    zone_map = None
     while not stopped.is_set():
         try:
             with urlopen(address + "/api/overlay", timeout=1) as response:
                 state = json.load(response)
         except (OSError, ValueError):
             state = {"status": "Нет связи с радаром"}
+        zone = state.get("zone")
+        if include_roads and zone:
+            if zone != map_zone:
+                zone_map = None
+                try:
+                    query = urlencode({"zone": zone})
+                    with urlopen(address + "/api/map?" + query, timeout=1) as response:
+                        zone_map = json.load(response)
+                    map_zone = zone
+                except HTTPError as error:
+                    if error.code == 422:
+                        map_zone = zone
+                        zone_map = {"error": f"Дороги зоны {zone} недоступны"}
+                except (OSError, ValueError):
+                    pass
+            state["map"] = zone_map
         try:
             messages.get_nowait()
         except Empty:
@@ -142,7 +162,7 @@ class Overlay:
         else:
             self.display.attributes("-transparentcolor", TRANSPARENT)
         self.set_visible(True)
-        threading.Thread(target=poll_state, args=(address, self.messages, self.stopped),
+        threading.Thread(target=poll_state, args=(address, self.messages, self.stopped, self.calibrating),
                          daemon=True).start()
         self.hotkey = threading.Thread(target=listen_for_hotkey,
                                        args=(self.stopped, self.toggle_requested), daemon=True)
@@ -201,6 +221,8 @@ class Overlay:
             tk.Checkbutton(panel, text=title, variable=value,
                            command=lambda k=key, v=value: self.change(k, v.get())).pack(anchor="w")
         tk.Button(panel, text="Сохранить", command=self.save).pack(fill="x")
+        self.show_roads = tk.BooleanVar(value=True)
+        tk.Checkbutton(panel, text="Дороги и выходы зоны", variable=self.show_roads).pack(anchor="w")
         self.auto_label = tk.StringVar(value="Автокалибровка")
         tk.Button(panel, textvariable=self.auto_label, command=self.toggle_auto).pack(fill="x")
         tk.Button(panel, textvariable=self.toggle_label, command=self.toggle_visibility).pack(fill="x")
@@ -326,6 +348,8 @@ class Overlay:
         player = self.state.get("pos")
         origin = (self.width / 2 + self.settings["x"], self.height / 2 + self.settings["y"])
         if player:
+            if self.calibrating and self.show_roads.get() and self.state.get("map"):
+                self.draw_calibration_roads(self.state["map"], player, origin)
             for item in self.state.get("objects", ()):
                 color = "#ff825f" if item["kind"] == "mob" else "#9fff62"
                 self.dot(project(item["pos"], player, origin, self.settings), color, 5)
@@ -340,6 +364,21 @@ class Overlay:
                                text=f'Зона {self.state.get("zone") or "—"}  ·  '
                                     f'{self.state.get("status", "Ожидаем радар")}  ·  '
                                     'голубой — персонаж, зелёный — ресурс, оранжевый — монстр')
+
+    def draw_calibration_roads(self, zone_map, player, origin):
+        if "error" in zone_map:
+            self.canvas.create_text(self.width // 2, 48, fill="#ffcf78", text=zone_map["error"])
+            return
+        points = [project(node, player, origin, self.settings) for node in zone_map["nodes"]]
+        for a, b in zone_map["edges"]:
+            self.canvas.create_line(*points[a], *points[b], fill="#ffcf78", width=3)
+        for a, b in zone_map["joins"]:
+            self.canvas.create_line(*points[a], *points[b], fill="#ffcf78", dash=(3, 4), width=2)
+        for index, exit in enumerate(zone_map["exits"], 1):
+            x, y = project(exit["pos"], player, origin, self.settings)
+            self.dot((x, y), "#fff3bf", 5)
+            if 0 <= x < self.width and 0 <= y < self.height:
+                self.canvas.create_text(x+10, y-9, text=str(index), fill="#fff3bf")
 
     def dot(self, point, color, radius):
         x, y = point
