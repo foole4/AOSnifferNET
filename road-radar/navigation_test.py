@@ -47,12 +47,23 @@ def invert_axes(axes, displacement):
             (y * right[0] - x * right[1]) / determinant)
 
 
-def cursor_direction(axes, center, position, waypoint):
-    displacement = tuple(b - a for a, b in zip(position, waypoint))
-    direction = invert_axes(axes, displacement)
+def cursor_direction(axes, center, position, waypoint, correction=0):
+    x, y = (b - a for a, b in zip(position, waypoint))
+    cosine, sine = math.cos(correction), math.sin(correction)
+    direction = invert_axes(axes, (x * cosine - y * sine, x * sine + y * cosine))
     scale = CURSOR_RADIUS / math.hypot(*direction)
     return tuple(round(value * scale + shift * CURSOR_RADIUS)
                  for value, shift in zip(direction, center))
+
+
+def correct_heading(correction, before, after, target):
+    dx, dy = (b - a for a, b in zip(before, after))
+    if math.hypot(dx, dy) < .5 or math.dist(after, target) <= ARRIVAL_RADIUS:
+        return correction
+    x, y = (b - a for a, b in zip(before, target))
+    error = math.atan2(dx * y - dy * x, dx * x + dy * y)
+    step = max(-math.pi / 8, min(math.pi / 8, .6 * error))
+    return math.remainder(correction + step, 2 * math.pi)
 
 
 class RouteFollower:
@@ -66,6 +77,11 @@ class RouteFollower:
         while self.index < len(self.points):
             previous, target = self.points[self.index - 1:self.index + 1]
             distance = math.dist(position, target)
+            if self.index == 1 and len(self.points) > 3:
+                road_end = self.points[2]
+                projected = project_on_edge(position, target, road_end)
+                if math.dist(projected, target) > 1 and math.dist(position, projected) <= ROAD_TOLERANCE:
+                    distance = 0
             if distance > ARRIVAL_RADIUS:
                 distance_to_segment = math.dist(position, project_on_edge(position, previous, target))
                 on_road = 1 < self.index < len(self.points) - 1
@@ -249,6 +265,8 @@ class NavigationTest:
         deadline = time.monotonic() + 240
         previous_target = None
         wrong_steps = 0
+        still_steps = 0
+        correction = 0.
         while time.monotonic() < deadline:
             state = self.telemetry(selection, movement)
             self.log.info("route check: position=%s index=%s", state["pos"], follower.index)
@@ -265,12 +283,17 @@ class NavigationTest:
             # Issue a fresh press after aiming. Some clients keep the original
             # destination when the cursor moves during a held button.
             before, after = self.pulse(
-                selection, movement, cursor_direction(axes, center, state["pos"], target),
+                selection, movement, cursor_direction(axes, center, state["pos"], target, correction),
                 distance=min(1.5, math.dist(state["pos"], target) - .5), settle=.12, latest=2,
                 label=f"route point {follower.index}")
             direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
-            self.log.info("route progress: target=%s remaining_before=%.3f remaining_after=%.3f dot=%.3f",
-                          target, math.dist(before, target), math.dist(after, target), direction)
+            correction = correct_heading(correction, before, after, target)
+            self.log.info("route progress: target=%s remaining_before=%.3f remaining_after=%.3f "
+                          "dot=%.3f heading_correction_deg=%+.1f", target, math.dist(before, target),
+                          math.dist(after, target), direction, math.degrees(correction))
+            still_steps = still_steps + 1 if math.dist(before, after) < .10 else 0
+            if still_steps >= 3:
+                raise TestStopped("Три команды ПКМ подряд без заметного смещения. Проверьте препятствие или захват Move.")
             if direction < 0 and math.dist(before, after) >= .5 and math.dist(after, target) > ARRIVAL_RADIUS:
                 wrong_steps += 1
                 if wrong_steps >= 2:
