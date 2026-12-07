@@ -19,7 +19,7 @@ class TestStopped(Exception):
 def calibration_axes(right, down):
     right_length, down_length = math.hypot(*right), math.hypot(*down)
     determinant = right[0] * down[1] - right[1] * down[0]
-    if min(right_length, down_length) < PROBE_DISTANCE or abs(determinant) < .35 * right_length * down_length:
+    if abs(determinant) < .35 * right_length * down_length:
         raise TestStopped("Калибровка: движение слабое или направления совпали. Выберите открытое место.")
     return right, down, determinant
 
@@ -116,34 +116,41 @@ class NavigationTest:
             raise TestStopped("Нет свежих координат. Пройдите немного вручную и запустите снова.")
         return state
 
-    def probe(self, selection, movement, offset):
-        start = self.telemetry(selection, movement, latest=10)
+    def pulse(self, selection, movement, offset, *, distance=PROBE_DISTANCE,
+              settle=PROBE_SETTLE, latest=10):
+        start = self.telemetry(selection, movement, latest=latest)
         movement.steer(*offset)
         end = start
         deadline = time.monotonic() + PROBE_HOLD
         try:
             while (remaining := deadline - time.monotonic()) > 0:
                 self.stopped.wait(min(.025, remaining))
-                end = self.telemetry(selection, movement, latest=10)
-                if math.dist(start["pos"], end["pos"]) >= PROBE_DISTANCE:
+                end = self.telemetry(selection, movement, latest=latest)
+                if math.dist(start["pos"], end["pos"]) >= distance:
                     break
         finally:
             movement.release()
-        deadline = time.monotonic() + PROBE_SETTLE
+        deadline = time.monotonic() + settle
         while (remaining := deadline - time.monotonic()) > 0:
             self.stopped.wait(min(.025, remaining))
-            end = self.telemetry(selection, movement, latest=10)
-        return tuple(b - a for a, b in zip(start["pos"], end["pos"]))
+            end = self.telemetry(selection, movement, latest=latest)
+        return start["pos"], end["pos"]
 
     def probe_axis(self, selection, movement, offset, axis):
-        displacement = self.probe(selection, movement, offset)
-        if math.hypot(*displacement) >= PROBE_DISTANCE:
-            return displacement
-        self.report(f"Калибровка: по оси {axis} нет движения, короткая проба в обратную сторону.")
-        reverse = self.probe(selection, movement, tuple(-value for value in offset))
-        if math.hypot(*reverse) < PROBE_DISTANCE:
+        vectors = []
+        for sign in (1, -1):
+            before, after = self.pulse(selection, movement, tuple(sign * value for value in offset))
+            length = math.dist(before, after)
+            if length >= PROBE_DISTANCE:
+                vectors.append(tuple(sign * (b - a) / length for a, b in zip(before, after)))
+        if not vectors:
             raise TestStopped(f"Калибровка остановлена: по оси {axis} нет движения в обе стороны.")
-        return tuple(-value for value in reverse)
+        if len(vectors) == 2 and sum(a * b for a, b in zip(*vectors)) < .5:
+            raise TestStopped(f"Калибровка: пробы по оси {axis} противоречат друг другу.")
+        axis_vector = tuple(sum(components) / len(vectors) for components in zip(*vectors))
+        self.report(f"Калибровка {axis}: {len(vectors)}/2 проб, направление "
+                    f"({axis_vector[0]:+.2f}, {axis_vector[1]:+.2f}).")
+        return axis_vector
 
     def drive(self, movement):
         with self.lock:
@@ -157,7 +164,7 @@ class NavigationTest:
         if math.dist(state["pos"], route["approaches"][1][-1]) <= ARRIVAL_RADIUS:
             self.report("Персонаж уже у выбранного выхода.", route)
             return
-        self.report("Калибровка ПКМ: пробное движение вправо и вниз от центра.", route)
+        self.report("Калибровка ПКМ: короткие пробы вправо, влево, вниз и вверх.", route)
         right = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
         down = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
         axes = calibration_axes(right, down)
@@ -167,8 +174,10 @@ class NavigationTest:
                 raise TestStopped("Цель сменилась во время калибровки.")
         route = self.catalog.route_from_position(zone, state["pos"], destination)
         follower = RouteFollower(route)
-        self.report("Движение к выходу. F1 — стоп.", route)
+        self.report("Калибровка завершена. Движение к выходу. F1 — стоп.", route)
         deadline = time.monotonic() + 240
+        previous_target = None
+        wrong_steps = 0
         while time.monotonic() < deadline:
             state = self.telemetry(selection, movement)
             target = follower.waypoint(state["pos"], time.monotonic())
@@ -176,8 +185,23 @@ class NavigationTest:
                 movement.release()
                 self.report("Достигли координат выхода.")
                 return
-            movement.steer(*cursor_direction(axes, state["pos"], target))
-            self.stopped.wait(.025)
+            if target != previous_target:
+                self.report(f"Точка {follower.index}/{len(follower.points)-1}: "
+                            f"({target[0]:.1f}, {target[1]:.1f}). F1 — стоп.")
+                previous_target = target
+                wrong_steps = 0
+            # Issue a fresh press after aiming. Some clients keep the original
+            # destination when the cursor moves during a held button.
+            before, after = self.pulse(
+                selection, movement, cursor_direction(axes, state["pos"], target),
+                distance=min(1.5, math.dist(state["pos"], target) - .5), settle=.12, latest=2)
+            direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
+            if direction < 0 and math.dist(before, after) >= .5 and math.dist(after, target) > ARRIVAL_RADIUS:
+                wrong_steps += 1
+                if wrong_steps >= 2:
+                    raise TestStopped("Два нажатия подряд увели от точки маршрута. ПКМ отпущена.")
+            else:
+                wrong_steps = 0
         raise TestStopped("Истекло отведённое время движения.")
 
     def run(self):
