@@ -23,9 +23,11 @@ if errorlevel 1 (
 git clone --depth 1 https://github.com/ao-data/ao-bin-dumps.git ao-bin-dumps
 if errorlevel 1 exit /b 1
 :run
+set "OVERLAY_ARGS="
+if defined ROAD_RADAR_OVERLAY set "OVERLAY_ARGS=--overlay %ROAD_RADAR_OVERLAY%"
 if "%~1"=="--demo" (
-    py -3 server.py --demo
+    py -3 server.py --demo %OVERLAY_ARGS%
 ) else (
-    py -3 server.py --sniffer "%SNIFFER%"
+    py -3 server.py --sniffer "%SNIFFER%" %OVERLAY_ARGS%
 )
 exit /b %errorlevel%

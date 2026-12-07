@@ -3,6 +3,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -13,13 +14,22 @@ from urllib.parse import parse_qs, urlsplit
 from maps import MapCatalog
 
 HERE = Path(__file__).resolve().parent
-LINE = re.compile(r"^\[(onResponse|onRequest)\]\[\d+\]\s+(Join|Move):\s+(\{.*\})$")
+LINE = re.compile(r"^\[(onResponse|onRequest|onEvent)\]\[\d+\]\s+(\w+):\s+(\{.*\})$")
+SPAWNS = {"NewMob": "mob", "NewHarvestableObject": "resource",
+          "NewSimpleHarvestableObjectList": "resource"}
+
+
+def valid_point(pos):
+    return (isinstance(pos, list) and len(pos) == 2 and
+            all(type(value) in (int, float) and math.isfinite(value) for value in pos))
 
 
 class Capture:
     def __init__(self):
         self.lock = threading.Lock()
         self.state = {"zone": None, "pos": None, "updated": None, "status": "Ожидаем Join"}
+        self.objects = {}
+        self.route = None
 
     def update(self, **values):
         with self.lock:
@@ -28,6 +38,28 @@ class Capture:
     def snapshot(self):
         with self.lock:
             return dict(self.state)
+
+    def overlay_snapshot(self):
+        with self.lock:
+            return {**self.state, "objects": list(self.objects.values()), "route": self.route}
+
+    def publish_route(self, zone, route):
+        with self.lock:
+            if zone != self.state["zone"]:
+                raise ValueError("Зона изменилась, выберите выходы заново")
+            self.route = route
+
+    def accept_object(self, event, data):
+        with self.lock:
+            if not self.state["zone"]:
+                return
+            if event == "Leave":
+                self.objects.pop(data.get("entityId"), None)
+                return
+            entries = data.get("harvestableObjectList", []) if event.endswith("List") else [data]
+            for entry in entries:
+                if isinstance(entry, dict) and type(entry.get("id")) is int and valid_point(entry.get("pos")):
+                    self.objects[entry["id"]] = {"kind": SPAWNS[event], "pos": entry["pos"]}
 
     def accept(self, line):
         line = line.strip()
@@ -47,15 +79,24 @@ class Capture:
         kind, event, payload = match.groups()
         try:
             data = json.loads(payload)
+            if kind == "onEvent":
+                if event in SPAWNS or event == "Leave":
+                    self.accept_object(event, data)
+                return
+            if event not in ("Join", "Move"):
+                return
             pos = data.get("pos")
-            if (not isinstance(pos, list) or len(pos) != 2 or
-                    not all(type(value) in (float, int) and math.isfinite(value) for value in pos)):
+            if not valid_point(pos):
                 print(f"[radar] {event}: missing or invalid coordinates", flush=True)
                 return
             if event == "Join" and kind == "onResponse":
                 zone = str(data.get("cluster") or "").strip()
                 if zone:
-                    self.update(zone=zone, pos=pos, updated=time.time(), status="Join")
+                    with self.lock:
+                        if self.state["zone"] != zone:
+                            self.route = None
+                        self.objects.clear()
+                        self.state.update(zone=zone, pos=pos, updated=time.time(), status="Join")
                 else:
                     print("[radar] Join: missing zone", flush=True)
             elif event == "Move" and kind == "onRequest":
@@ -78,17 +119,41 @@ class Capture:
             self.accept(line)
         code = child.wait()
         print(f"[radar] Sniffer exited with code {code}", flush=True)
-        self.update(status=f"Сниффер завершился (код {code}) · см. окно start.bat")
+        self.update(pos=None, status=f"Сниффер завершился (код {code}) · см. окно start.bat")
 
 
 def handler_for(catalog, capture):
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/api/overlay/route":
+                self.send_error(404)
+                return
+            if self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}":
+                self.send_error(403)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4096:
+                    raise ValueError("Некорректный запрос маршрута")
+                selection = json.loads(self.rfile.read(length))
+                zone, source, destination = (selection.get(key) for key in ("zone", "from", "to"))
+                if not all(isinstance(value, str) for value in (zone, source, destination)):
+                    raise ValueError("Некорректный запрос маршрута")
+                capture.publish_route(zone, None)
+                route = catalog.route(zone, source, destination) if source and destination and source != destination else None
+                capture.publish_route(zone, route)
+                self.send_bytes(json.dumps(route).encode(), "application/json")
+            except (AttributeError, ValueError) as error:
+                self.send_bytes(json.dumps({"error": str(error)}).encode(), "application/json", 422)
+
         def do_GET(self):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             try:
                 if url.path == "/api/state":
                     response = capture.snapshot()
+                elif url.path == "/api/overlay":
+                    response = capture.overlay_snapshot()
                 elif url.path == "/api/map":
                     response = catalog.load(query.get("zone", [""])[0])
                 elif url.path == "/api/route":
@@ -131,7 +196,12 @@ def main():
     parser.add_argument("--demo", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--overlay", choices=("calibrate", "route"))
     args = parser.parse_args()
+    if args.overlay and sys.platform != "win32":
+        parser.error("The desktop overlay requires Windows.")
+    if args.overlay == "route" and not (HERE / "overlay-settings.json").is_file():
+        parser.error("Run calibrate.bat and save a profile before using start2.bat.")
     if not (args.data / "cluster").is_dir() or not (args.data / "templates").is_dir():
         parser.error("Map dump is missing cluster/ or templates/.")
     if not args.demo and (not args.sniffer or not args.sniffer.is_file()):
@@ -140,9 +210,12 @@ def main():
     capture = Capture()
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture)) as server:
         child = None
+        overlay = None
         try:
             if args.demo:
                 capture.update(zone="0201", pos=[40, 60], status="Демо · тестовая позиция")
+                capture.accept_object("NewMob", {"id": 1, "pos": [48, 67]})
+                capture.accept_object("NewHarvestableObject", {"id": 2, "pos": [28, 58]})
             else:
                 exe = args.sniffer.resolve()
                 try:
@@ -158,12 +231,17 @@ def main():
                     threading.Thread(target=capture.read, args=(child,), daemon=True).start()
             address = f"http://127.0.0.1:{server.server_port}"
             print(f"Albion Road Radar: {address}", flush=True)
+            if args.overlay:
+                overlay = subprocess.Popen([sys.executable, str(HERE / "overlay.py"), args.overlay, address])
             if not args.no_browser:
                 webbrowser.open(address)
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            if overlay is not None and overlay.poll() is None:
+                overlay.terminate()
+                overlay.wait()
             if child is not None and child.poll() is None:
                 child.terminate()
                 child.wait()

@@ -1,0 +1,267 @@
+import argparse
+import ctypes
+from ctypes import wintypes
+import json
+import math
+from pathlib import Path
+from queue import Empty, Full, Queue
+import sys
+import threading
+import tkinter as tk
+from urllib.request import urlopen
+
+PROFILE = Path(__file__).with_name("overlay-settings.json")
+TRANSPARENT = "#ff00ff"
+DEFAULT = {"x": 0, "y": 0, "sx": 12, "sy": 8, "angle": 0,
+           "shear": 0, "flip_x": False, "flip_y": False, "opacity": 0.60}
+
+
+def load_profile(path, required=False):
+    if not path.exists() and not required:
+        return DEFAULT.copy()
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    settings = DEFAULT.copy()
+    for key, value in settings.items():
+        candidate = saved.get(key, value)
+        if isinstance(value, bool):
+            if type(candidate) is not bool:
+                raise ValueError(f"Некорректное значение: {key}")
+        elif type(candidate) not in (int, float) or not math.isfinite(candidate):
+            raise ValueError(f"Некорректное значение: {key}")
+        settings[key] = candidate
+    if (not 0.25 <= settings["sx"] <= 80 or not 0.25 <= settings["sy"] <= 80
+            or not 0.2 <= settings["opacity"] <= 0.9):
+        raise ValueError("Масштаб или прозрачность вне диапазона")
+    return settings
+
+
+def project(point, player, origin, settings):
+    x, z = point[0] - player[0], point[1] - player[1]
+    angle = math.radians(settings["angle"])
+    sine, cosine = math.sin(angle), math.cos(angle)
+    horizontal = x * cosine - z * sine
+    vertical = x * sine + z * cosine
+    sx = -settings["sx"] if settings["flip_x"] else settings["sx"]
+    sy = -settings["sy"] if settings["flip_y"] else settings["sy"]
+    return (origin[0] + horizontal * sx + vertical * settings["shear"],
+            origin[1] - vertical * sy)
+
+
+def poll_state(address, messages, stopped):
+    while not stopped.is_set():
+        try:
+            with urlopen(address + "/api/overlay", timeout=1) as response:
+                state = json.load(response)
+        except (OSError, ValueError):
+            state = {"status": "Нет связи с радаром"}
+        try:
+            messages.get_nowait()
+        except Empty:
+            pass
+        try:
+            messages.put_nowait(state)
+        except Full:
+            pass
+        stopped.wait(0.10)
+
+
+def make_click_through(window):
+    user32 = ctypes.windll.user32
+    user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_long)
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    user32.SetWindowPos.restype = wintypes.BOOL
+    hwnd = user32.GetAncestor(window.winfo_id(), 2)
+    style = user32.GetWindowLongW(hwnd, -20)
+    # WS_EX_LAYERED + WS_EX_TRANSPARENT + WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW
+    user32.SetWindowLongW(hwnd, -20, style | 0x00080020 | 0x08000080)
+    applied = user32.GetWindowLongW(hwnd, -20)
+    if not hwnd or applied & 0x08080020 != 0x08080020:
+        raise RuntimeError("Не удалось включить пропуск мыши")
+    # Keep the window topmost without taking focus or changing its size.
+    if not user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0033):
+        raise RuntimeError("Не удалось закрепить оверлей")
+
+
+class Overlay:
+    def __init__(self, mode, address):
+        self.calibrating = mode == "calibrate"
+        self.settings = load_profile(PROFILE, required=not self.calibrating)
+        self.messages = Queue(maxsize=1)
+        self.stopped = threading.Event()
+        self.state = {}
+        self.display = tk.Tk()
+        self.display.withdraw()
+        self.display.overrideredirect(True)
+        self.width = self.display.winfo_screenwidth()
+        self.height = self.display.winfo_screenheight()
+        self.display.geometry(f"{self.width}x{self.height}+0+0")
+        background = "#253331" if self.calibrating else TRANSPARENT
+        self.display.configure(bg=background)
+        self.canvas = tk.Canvas(self.display, bg=background, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        if self.calibrating:
+            self.display.attributes("-topmost", True, "-alpha", self.settings["opacity"])
+            self.create_controls()
+        else:
+            self.display.attributes("-transparentcolor", TRANSPARENT)
+        self.display.deiconify()
+        if not self.calibrating:
+            self.display.update_idletasks()
+            make_click_through(self.display)
+        threading.Thread(target=poll_state, args=(address, self.messages, self.stopped),
+                         daemon=True).start()
+
+    def create_controls(self):
+        panel = tk.Toplevel(self.display)
+        panel.title("Калибровка Albion")
+        panel.geometry("+18+18")
+        panel.attributes("-topmost", True)
+        panel.protocol("WM_DELETE_WINDOW", self.display.destroy)
+        self.display.bind("<Escape>", lambda _: self.display.destroy())
+        panel.bind("<Escape>", lambda _: self.display.destroy())
+        self.feedback = tk.StringVar(value="Перетащите карту или прокрутите колёсико")
+        self.controls = {}
+        for key, title, lo, hi, resolution in (
+            ("sx", "Масштаб X", .25, 80, .25), ("sy", "Масштаб Y", .25, 80, .25),
+            ("angle", "Поворот", -180, 180, 1), ("shear", "Скос", -40, 40, .25),
+            ("x", "Сдвиг X", -self.width // 2, self.width // 2, 1),
+            ("y", "Сдвиг Y", -self.height // 2, self.height // 2, 1),
+            ("opacity", "Видимость", .2, .9, .01),
+        ):
+            value = tk.DoubleVar(value=self.settings[key])
+            self.controls[key] = value
+            tk.Scale(panel, label=title, variable=value, from_=lo, to=hi, resolution=resolution,
+                     orient="horizontal", length=250).pack(anchor="w")
+            value.trace_add("write", lambda *_, k=key, v=value: self.change(k, v.get()))
+        for key, title in (("flip_x", "Отразить X"), ("flip_y", "Отразить Y")):
+            value = tk.BooleanVar(value=self.settings[key])
+            self.controls[key] = value
+            tk.Checkbutton(panel, text=title, variable=value,
+                           command=lambda k=key, v=value: self.change(k, v.get())).pack(anchor="w")
+        tk.Button(panel, text="Сохранить", command=self.save).pack(fill="x")
+        tk.Label(panel, textvariable=self.feedback, wraplength=250).pack()
+        self.canvas.bind("<ButtonPress-1>", self.start_drag)
+        self.canvas.bind("<B1-Motion>", self.drag)
+        self.canvas.bind("<MouseWheel>", self.zoom)
+
+    def change(self, key, value):
+        self.settings[key] = value
+        if key == "opacity":
+            self.display.attributes("-alpha", value)
+
+    def start_drag(self, event):
+        self.drag_start = (event.x, event.y, self.settings["x"], self.settings["y"])
+
+    def drag(self, event):
+        x, y, start_x, start_y = self.drag_start
+        for key, value, limit in (("x", start_x + event.x - x, self.width // 2),
+                                  ("y", start_y + event.y - y, self.height // 2)):
+            self.controls[key].set(max(-limit, min(limit, value)))
+
+    def zoom(self, event):
+        factor = math.pow(1.10, event.delta / 120)
+        for key in ("sx", "sy"):
+            self.controls[key].set(max(.25, min(80, self.settings[key] * factor)))
+
+    def save(self):
+        try:
+            temporary = PROFILE.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
+            temporary.replace(PROFILE)
+        except OSError as error:
+            self.feedback.set(str(error))
+        else:
+            self.feedback.set("Профиль сохранён. Закройте радар и запустите start2.bat.")
+
+    def refresh(self):
+        try:
+            self.state = self.messages.get_nowait()
+        except Empty:
+            pass
+        self.draw()
+        self.display.after(50, self.refresh)
+
+    def draw(self):
+        canvas = self.canvas
+        canvas.delete("all")
+        player = self.state.get("pos")
+        origin = (self.width / 2 + self.settings["x"], self.height / 2 + self.settings["y"])
+        if player:
+            for item in self.state.get("objects", ()):
+                color = "#ff825f" if item["kind"] == "mob" else "#9fff62"
+                self.dot(project(item["pos"], player, origin, self.settings), color, 5)
+            route = self.state.get("route")
+            if route and not self.calibrating:
+                self.draw_route(route, lambda point: project(point, player, origin, self.settings))
+                self.draw_overview(route, player)
+        if self.calibrating or player:
+            self.dot(origin, "#56ebff", 7)
+        if self.calibrating:
+            canvas.create_text(self.width // 2, 26, fill="white",
+                               text=f'Зона {self.state.get("zone") or "—"}  ·  '
+                                    f'{self.state.get("status", "Ожидаем радар")}  ·  '
+                                    'голубой — персонаж, зелёный — ресурс, оранжевый — монстр')
+
+    def dot(self, point, color, radius):
+        x, y = point
+        if 0 <= x < self.width and 0 <= y < self.height:
+            self.canvas.create_oval(x-radius, y-radius, x+radius, y+radius,
+                                    fill=color, outline="#14211d", width=2)
+
+    def draw_route(self, route, transform, width=4):
+        for points, dash in [(route["points"], ()), *((segment, (6, 5)) for segment in route["approaches"])]:
+            coordinates = [axis for point in points for axis in transform(point)]
+            if len(coordinates) >= 4:
+                self.canvas.create_line(*coordinates, fill="#80ff9f", width=width, dash=dash)
+
+    def draw_overview(self, route, player):
+        points = route["points"] + [point for segment in route["approaches"] for point in segment]
+        xs, ys = zip(*points)
+        span_x, span_y = max(xs) - min(xs), max(ys) - min(ys)
+        scale = min(210 / max(span_x, 1), 144 / max(span_y, 1))
+        x, y = self.width - 28, 32
+
+        def fit(point):
+            return (x - 105 + (point[0] - (min(xs) + max(xs)) / 2) * scale,
+                    y + 72 - (point[1] - (min(ys) + max(ys)) / 2) * scale)
+
+        self.draw_route(route, fit, width=2)
+        for point, label in ((route["approaches"][0][0], "A"), (route["approaches"][-1][-1], "B")):
+            px, py = fit(point)
+            self.canvas.create_text(px, py - 9, text=label, fill="white")
+        px, py = fit(player)
+        if x - 218 <= px <= x + 8 and y - 8 <= py <= y + 152:
+            self.dot((px, py), "#56ebff", 4)
+
+    def run(self):
+        self.refresh()
+        try:
+            self.display.mainloop()
+        finally:
+            self.stopped.set()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("calibrate", "route"))
+    parser.add_argument("address")
+    args = parser.parse_args()
+    if sys.platform != "win32":
+        parser.error("The desktop overlay requires Windows.")
+    ctypes.windll.user32.SetProcessDPIAware()
+    try:
+        Overlay(args.mode, args.address).run()
+    except (OSError, ValueError, AttributeError, RuntimeError, tk.TclError) as error:
+        print(f"[overlay] {error}", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

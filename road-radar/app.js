@@ -7,6 +7,7 @@ let zone = null;
 let player = null;
 let route = null;
 let routeVersion = 0;
+let routeUpdates = Promise.resolve();
 let scale = 1;
 let offset = [0, 0];
 let drag = null;
@@ -106,9 +107,23 @@ async function selectRoute() {
   route = null;
   byId("route-status").textContent = "";
   draw();
-  if (!from.value || !to.value || from.value === to.value) return;
+  if (!zone) return;
+  const selection = { zone, from: from.value, to: to.value };
+  const update = routeUpdates.then(async () => {
+    if (request !== routeVersion) return null;
+    const response = await fetch("/api/overlay/route", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(selection),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error ?? response.statusText);
+    return result;
+  });
+  routeUpdates = update.catch(() => {});
   try {
-    const result = await api("/api/route", { zone, from: from.value, to: to.value });
+    const result = await update;
+    if (!result) return;
     if (request !== routeVersion) return;
     route = result;
     byId("route-status").textContent =

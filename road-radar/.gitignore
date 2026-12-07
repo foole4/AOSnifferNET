@@ -1,2 +1,5 @@
 /ao-bin-dumps/
 __pycache__/
+
+/overlay-settings.json
+/overlay-settings.tmp
