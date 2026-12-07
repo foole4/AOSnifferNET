@@ -57,6 +57,9 @@ function draw() {
   if (!map) return;
   for (const [a, b] of map.edges) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2);
   for (const [a, b] of map.joins) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2, [2, 2]);
+  for (const exit of map.exits) {
+    if (exit.approach) line([exit.pos, exit.approach.point], "#ffd796", 1.5, [4, 4]);
+  }
   if (route) {
     line(route.points, "#7ded9b", 4);
     for (const approach of route.approaches) line(approach, "#7ded9b", 2, [4, 4]);
@@ -172,7 +175,10 @@ async function poll() {
         map = await api("/api/map", { zone });
         byId("zone").textContent = `${zone} · ${map.name}`;
         for (const select of [from, to]) {
-          map.exits.forEach((exit, index) => select.add(new Option(`Выход ${index + 1}`, exit.id)));
+          map.exits.forEach((exit, index) => {
+            const label = exit.dungeon ? "Вход в подземелье" : "Выход";
+            select.add(new Option(`${label} ${index + 1}`, exit.id));
+          });
         }
         fit();
       } catch (error) {

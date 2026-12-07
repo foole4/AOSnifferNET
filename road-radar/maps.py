@@ -10,6 +10,16 @@ def pair(text):
     return values[0], values[-1]
 
 
+def project_on_edge(point, a, b):
+    dx, dz = b[0] - a[0], b[1] - a[1]
+    length_squared = dx * dx + dz * dz
+    if not length_squared:
+        return a
+    fraction = ((point[0] - a[0]) * dx + (point[1] - a[1]) * dz) / length_squared
+    fraction = max(0, min(1, fraction))
+    return a[0] + fraction * dx, a[1] + fraction * dz
+
+
 class MapCatalog:
     def __init__(self, root):
         self.clusters = defaultdict(list)
@@ -78,6 +88,8 @@ class MapCatalog:
                     details = tile.find("exit")
                     if details is not None and details.get("kind") == "Cluster" and tile.get("pos"):
                         exits.append({"pos": transform(pair(tile.get("pos"))),
+                                      "dungeon": details.get("staticdungeonentrance", "NoStaticDungeonExit")
+                                      != "NoStaticDungeonExit",
                                       "id": f'{instance.get("id")}/{member.get("id")}'})
         # Join nearby endpoints where separately authored road pieces meet.
         joins = set()
@@ -92,26 +104,49 @@ class MapCatalog:
                         if edge not in edges and math.dist(nodes[i], nodes[j]) <= tolerance:
                             joins.add(edge)
             bins[x, z].append(i)
+        for entry in exits:
+            if not edges:
+                break
+            point = entry["pos"]
+            candidates = ((project_on_edge(point, nodes[a], nodes[b]), (a, b))
+                          for a, b in edges)
+            anchor, edge = min(candidates, key=lambda item: (math.dist(point, item[0]), item[1]))
+            # A dungeon entrance can be farther from the main road than a zone exit.
+            # These links are visual estimates and are excluded from road distance.
+            limit = 120 if entry["dungeon"] else 85
+            if math.dist(point, anchor) <= limit:
+                entry["approach"] = {"point": anchor, "edge": edge}
         return {"zone": zone, "name": path.name.removesuffix(".cluster.xml"), "nodes": nodes,
                 "edges": sorted(edges), "joins": sorted(joins), "exits": exits, "bounds": bounds}
 
     def route(self, zone, source, destination):
         data = self.load(zone)
-        nodes = data["nodes"]
+        nodes = list(data["nodes"])
         graph = defaultdict(list)
-        for a, b in data["edges"] + data["joins"]:
+
+        def connect(a, b):
             distance = math.dist(nodes[a], nodes[b])
             graph[a].append((b, distance))
             graph[b].append((a, distance))
+
+        for a, b in data["edges"] + data["joins"]:
+            connect(a, b)
         if not graph:
             raise ValueError("В этой зоне нет дорожного графа")
-        exits = {entry["id"]: entry["pos"] for entry in data["exits"]}
+        exits = {entry["id"]: entry for entry in data["exits"]}
         if source not in exits or destination not in exits:
             raise ValueError("Выберите два выхода на карте")
-        endpoints = [exits[source], exits[destination]]
-        start, finish = [min(graph, key=lambda i: math.dist(nodes[i], pos)) for pos in endpoints]
-        if any(math.dist(nodes[i], pos) > 85 for i, pos in zip((start, finish), endpoints)):
+        entries = [exits[source], exits[destination]]
+        if any("approach" not in entry for entry in entries):
             raise ValueError("Один из выходов слишком далеко от дорожного графа")
+        start, finish = len(nodes), len(nodes) + 1
+        for index, entry in zip((start, finish), entries):
+            nodes.append(entry["approach"]["point"])
+            for endpoint in entry["approach"]["edge"]:
+                connect(index, endpoint)
+        if entries[0]["approach"]["edge"] == entries[1]["approach"]["edge"]:
+            connect(start, finish)
+        endpoints = [entry["pos"] for entry in entries]
         queue = [(0, start)]
         best = {start: 0}
         previous = {}
