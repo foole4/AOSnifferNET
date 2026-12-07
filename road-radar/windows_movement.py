@@ -85,7 +85,7 @@ class WindowsMovement:
         if self.user.GetForegroundWindow() != self.window:
             raise TestStopped("Окно Albion Online потеряло фокус. ПКМ отпущена.")
 
-    def steer(self, dx, dy):
+    def client_center(self, dx=0, dy=0):
         self.require_focus()
         bounds = wintypes.RECT()
         if not self.user.GetClientRect(self.window, ctypes.byref(bounds)):
@@ -95,7 +95,10 @@ class WindowsMovement:
             raise TestStopped("Рассчитанная точка курсора вне окна Albion Online.")
         if not self.user.ClientToScreen(self.window, ctypes.byref(point)):
             raise OSError("Не удалось определить положение окна игры.")
-        target = point.x, point.y
+        return point.x, point.y
+
+    def steer(self, dx, dy):
+        target = self.client_center(dx, dy)
         if target != self.cursor:
             if not self.user.SetCursorPos(*target):
                 raise OSError("Не удалось переместить курсор.")

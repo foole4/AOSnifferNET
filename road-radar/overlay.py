@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from calibration import GuidedCalibration
+from navigation_test import invert_axes
 
 PROFILE = Path(__file__).with_name("overlay-settings.json")
 TRANSPARENT = "#ff00ff"
@@ -138,7 +139,8 @@ def make_click_through(window, enabled=True):
 class Overlay:
     def __init__(self, mode, address):
         self.calibrating = mode == "calibrate"
-        self.settings = load_profile(PROFILE, required=not self.calibrating)
+        self.testing = mode == "test"
+        self.settings = DEFAULT.copy() if self.testing else load_profile(PROFILE, required=mode == "route")
         self.messages = Queue(maxsize=1)
         self.stopped = threading.Event()
         self.toggle_requested = threading.Event()
@@ -162,7 +164,8 @@ class Overlay:
         else:
             self.display.attributes("-transparentcolor", TRANSPARENT)
         self.set_visible(True)
-        threading.Thread(target=poll_state, args=(address, self.messages, self.stopped, self.calibrating),
+        threading.Thread(target=poll_state,
+                         args=(address, self.messages, self.stopped, self.calibrating or self.testing),
                          daemon=True).start()
         self.hotkey = threading.Thread(target=listen_for_hotkey,
                                        args=(self.stopped, self.toggle_requested), daemon=True)
@@ -335,6 +338,9 @@ class Overlay:
     def draw(self):
         canvas = self.canvas
         canvas.delete("all")
+        if self.testing:
+            self.draw_test()
+            return
         if self.automatic:
             x, y = self.automatic.guide
             text = ("Ждём Move…" if self.automatic.click else
@@ -349,7 +355,7 @@ class Overlay:
         origin = (self.width / 2 + self.settings["x"], self.height / 2 + self.settings["y"])
         if player:
             if self.calibrating and self.show_roads.get() and self.state.get("map"):
-                self.draw_calibration_roads(self.state["map"], player, origin)
+                self.draw_roads(self.state["map"], lambda point: project(point, player, origin, self.settings))
             for item in self.state.get("objects", ()):
                 color = "#ff825f" if item["kind"] == "mob" else "#9fff62"
                 self.dot(project(item["pos"], player, origin, self.settings), color, 5)
@@ -365,17 +371,39 @@ class Overlay:
                                     f'{self.state.get("status", "Ожидаем радар")}  ·  '
                                     'голубой — персонаж, зелёный — ресурс, оранжевый — монстр')
 
-    def draw_calibration_roads(self, zone_map, player, origin):
+    def draw_test(self):
+        test = self.state.get("navigation_test", {})
+        self.canvas.create_text(self.width // 2, 26, fill="white",
+                                text=test.get("status", "Ожидаем тест") + "  ·  F8 скрыть/показать")
+        projection = test.get("projection")
+        player = self.state.get("pos")
+        if projection and player:
+            origin = projection["origin"]
+
+            def transform(point):
+                displacement = tuple(b - a for a, b in zip(player, point))
+                aim = invert_axes(projection["axes"], displacement)
+                return tuple(pixel + value * projection["radius"] for pixel, value in zip(origin, aim))
+
+            if self.state.get("map"):
+                self.draw_roads(self.state["map"], transform)
+            if test.get("route"):
+                self.draw_route(test["route"], transform)
+            self.dot(origin, "#56ebff", 7)
+        if test.get("cursor"):
+            self.dot(test["cursor"], "#ff70e0", 6)
+
+    def draw_roads(self, zone_map, transform):
         if "error" in zone_map:
             self.canvas.create_text(self.width // 2, 48, fill="#ffcf78", text=zone_map["error"])
             return
-        points = [project(node, player, origin, self.settings) for node in zone_map["nodes"]]
+        points = [transform(node) for node in zone_map["nodes"]]
         for a, b in zone_map["edges"]:
             self.canvas.create_line(*points[a], *points[b], fill="#ffcf78", width=3)
         for a, b in zone_map["joins"]:
             self.canvas.create_line(*points[a], *points[b], fill="#ffcf78", dash=(3, 4), width=2)
         for index, exit in enumerate(zone_map["exits"], 1):
-            x, y = project(exit["pos"], player, origin, self.settings)
+            x, y = transform(exit["pos"])
             self.dot((x, y), "#fff3bf", 5)
             if 0 <= x < self.width and 0 <= y < self.height:
                 self.canvas.create_text(x+10, y-9, text=str(index), fill="#fff3bf")
@@ -422,7 +450,7 @@ class Overlay:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("calibrate", "route"))
+    parser.add_argument("mode", choices=("calibrate", "route", "test"))
     parser.add_argument("address")
     args = parser.parse_args()
     if sys.platform != "win32":

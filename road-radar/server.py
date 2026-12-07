@@ -173,6 +173,8 @@ def handler_for(catalog, capture, navigation_test=None):
                         response["navigation_test"] = navigation_test.snapshot(response["zone"])
                 elif url.path == "/api/overlay":
                     response = capture.overlay_snapshot()
+                    if navigation_test is not None:
+                        response["navigation_test"] = navigation_test.snapshot(response["zone"])
                 elif url.path == "/api/map":
                     response = catalog.load(query.get("zone", [""])[0])
                 elif url.path == "/api/route":
@@ -217,6 +219,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--overlay", choices=("calibrate", "route"))
     parser.add_argument("--test-walk", action="store_true")
+    parser.add_argument("--test-hold", action="store_true")
     args = parser.parse_args()
     if args.test_walk and not args.demo and sys.platform != "win32":
         parser.error("The movement test requires Windows.")
@@ -230,7 +233,7 @@ def main():
         parser.error("Pass the path to AOSnifferNET.exe using --sniffer.")
     catalog = MapCatalog(args.data)
     capture = Capture()
-    navigation_test = NavigationTest(catalog, capture) if args.test_walk else None
+    navigation_test = NavigationTest(catalog, capture, hold=args.test_hold) if args.test_walk else None
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture, navigation_test)) as server:
         child = None
         overlay = None
@@ -255,8 +258,9 @@ def main():
                     threading.Thread(target=capture.read, args=(child,), daemon=True).start()
             address = f"http://127.0.0.1:{server.server_port}"
             print(f"Albion Road Radar: {address}", flush=True)
-            if args.overlay:
-                overlay = subprocess.Popen([sys.executable, str(HERE / "overlay.py"), args.overlay, address])
+            overlay_mode = args.overlay or ("test" if navigation_test is not None and not args.demo else None)
+            if overlay_mode:
+                overlay = subprocess.Popen([sys.executable, str(HERE / "overlay.py"), overlay_mode, address])
             if navigation_test is not None and not args.demo:
                 import ctypes
                 ctypes.windll.user32.SetProcessDPIAware()

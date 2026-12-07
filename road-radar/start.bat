@@ -25,6 +25,7 @@ if errorlevel 1 exit /b 1
 :run
 set "TEST_ARGS="
 if defined ROAD_RADAR_TEST set "TEST_ARGS=--test-walk"
+if defined ROAD_RADAR_TEST_HOLD set "TEST_ARGS=--test-walk --test-hold"
 set "OVERLAY_ARGS="
 if defined ROAD_RADAR_OVERLAY set "OVERLAY_ARGS=--overlay %ROAD_RADAR_OVERLAY%"
 if "%~1"=="--demo" (

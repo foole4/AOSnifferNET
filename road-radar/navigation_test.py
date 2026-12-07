@@ -10,6 +10,7 @@ from maps import project_on_edge
 ROAD_TOLERANCE = 5
 ARRIVAL_RADIUS = 2
 CURSOR_RADIUS = 40
+DRIVE_RADIUS = 80
 PROBE_HOLD = .35
 PROBE_SETTLE = .30
 PROBE_SETTLE_LIMIT = 2.5
@@ -51,7 +52,7 @@ def cursor_direction(axes, center, position, waypoint, correction=0):
     x, y = (b - a for a, b in zip(position, waypoint))
     cosine, sine = math.cos(correction), math.sin(correction)
     direction = invert_axes(axes, (x * cosine - y * sine, x * sine + y * cosine))
-    scale = CURSOR_RADIUS / math.hypot(*direction)
+    scale = DRIVE_RADIUS / math.hypot(*direction)
     return tuple(round(value * scale + shift * CURSOR_RADIUS)
                  for value, shift in zip(direction, center))
 
@@ -99,7 +100,7 @@ class RouteFollower:
 
 
 class NavigationTest:
-    def __init__(self, catalog, capture):
+    def __init__(self, catalog, capture, hold=False):
         self.catalog = catalog
         self.capture = capture
         self.lock = threading.Lock()
@@ -107,6 +108,9 @@ class NavigationTest:
         self.selection = None
         self.status = "Выберите один выход. F1 в игре — запуск/стоп."
         self.route = None
+        self.hold = hold
+        self.projection = None
+        self.cursor = None
         self.log = logging.Logger("road-radar.navigation")
         self.log.addHandler(logging.NullHandler())
 
@@ -133,7 +137,9 @@ class NavigationTest:
         with self.lock:
             if not self.selection or self.selection[0] != zone:
                 return {"route": None, "status": self.status, "destination": ""}
-            return {"route": self.route, "status": self.status, "destination": self.selection[1]}
+            return {"route": self.route, "status": self.status, "destination": self.selection[1],
+                    "projection": self.projection if self.projection and self.projection["zone"] == zone else None,
+                    "cursor": self.cursor}
 
     def report(self, message, route=None):
         with self.lock:
@@ -160,7 +166,7 @@ class NavigationTest:
         return state
 
     def pulse(self, selection, movement, offset, *, distance=PROBE_DISTANCE,
-              settle=.12, latest=10, label="calibration", wait_until_still=False):
+              settle=.12, latest=10, label="calibration", wait_until_still=False, hold=False):
         start = self.telemetry(selection, movement, latest=latest)
         end = start
         began = time.monotonic()
@@ -178,7 +184,10 @@ class NavigationTest:
         try:
             movement.steer(*offset)
             pressed = time.monotonic()
-            self.log.info("%s RMB down: cursor_screen_px=%s", label, movement.cursor)
+            with self.lock:
+                self.cursor = movement.cursor
+            self.log.info("%s RMB %s: cursor_screen_px=%s", label,
+                          "hold" if hold else "down", movement.cursor)
             deadline = pressed + PROBE_HOLD
             try:
                 while (remaining := deadline - time.monotonic()) > 0:
@@ -187,8 +196,9 @@ class NavigationTest:
                     if math.dist(start["pos"], end["pos"]) >= distance:
                         break
             finally:
-                movement.release()
-                self.log.info("%s RMB up: held_ms=%.0f", label, 1000 * (time.monotonic() - pressed))
+                if not hold:
+                    movement.release()
+                    self.log.info("%s RMB up: held_ms=%.0f", label, 1000 * (time.monotonic() - pressed))
             if wait_until_still:
                 end = self.wait_for_still(read_sample, end, label)
             else:
@@ -235,6 +245,8 @@ class NavigationTest:
     def drive(self, movement):
         with self.lock:
             selection = self.selection
+            self.projection = None
+            self.cursor = None
         self.log.info("F1 start: selection=%s", selection)
         if not selection:
             raise TestStopped("Сначала выберите выход в браузере.")
@@ -252,16 +264,22 @@ class NavigationTest:
         x_probes = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
         y_probes = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
         axes, center, disagreement = calibration_axes(*x_probes, *y_probes)
+        client_x, client_y = movement.client_center()
         self.log.info("calibration basis: X=%s Y=%s det=%.4f aim_center_offset_px=%s disagreement=%.3f",
                       *axes, tuple(value * CURSOR_RADIUS for value in center), disagreement)
         state = self.telemetry(selection, movement)
         with self.lock:
             if selection != self.selection:
                 raise TestStopped("Цель сменилась во время калибровки.")
+            self.projection = {
+                "zone": zone, "axes": axes, "radius": CURSOR_RADIUS,
+                "origin": [client_x + center[0] * CURSOR_RADIUS, client_y + center[1] * CURSOR_RADIUS],
+            }
         route = self.catalog.route_from_position(zone, state["pos"], destination)
         follower = RouteFollower(route)
         self.log.info("route after probes: waypoints=%s", follower.points)
-        self.report("Калибровка завершена. Движение к выходу. F1 — стоп.", route)
+        mode = "удержание ПКМ" if self.hold else "клики ПКМ"
+        self.report(f"Калибровка завершена. Движение к выходу: {mode}. F1 — стоп.", route)
         deadline = time.monotonic() + 240
         previous_target = None
         wrong_steps = 0
@@ -280,12 +298,11 @@ class NavigationTest:
                             f"({target[0]:.1f}, {target[1]:.1f}). F1 — стоп.")
                 previous_target = target
                 wrong_steps = 0
-            # Issue a fresh press after aiming. Some clients keep the original
-            # destination when the cursor moves during a held button.
             before, after = self.pulse(
                 selection, movement, cursor_direction(axes, center, state["pos"], target, correction),
-                distance=min(1.5, math.dist(state["pos"], target) - .5), settle=.12, latest=2,
-                label=f"route point {follower.index}")
+                distance=min(1.5, math.dist(state["pos"], target) - .5),
+                settle=0 if self.hold else .12, latest=2,
+                label=f"route point {follower.index}", hold=self.hold)
             direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
             correction = correct_heading(correction, before, after, target)
             self.log.info("route progress: target=%s remaining_before=%.3f remaining_after=%.3f "
