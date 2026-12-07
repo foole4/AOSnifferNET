@@ -8,6 +8,8 @@ let player = null;
 let route = null;
 let routeVersion = 0;
 let routeUpdates = Promise.resolve();
+let testWalk = false;
+let pendingSelection = false;
 let scale = 1;
 let offset = [0, 0];
 let drag = null;
@@ -63,7 +65,7 @@ function draw() {
   }
   if (route) {
     line(route.points, "#7ded9b", 4);
-    for (const approach of route.approaches) line(approach, "#7ded9b", 2, [4, 4]);
+    for (const approach of route.approaches) line(approach, testWalk ? "#56ebff" : "#7ded9b", 2, [4, 4]);
   }
   map.exits.forEach((exit, index) => {
     const [x, y] = project(exit.pos);
@@ -108,10 +110,11 @@ async function selectRoute() {
   byId("route-status").textContent = "";
   draw();
   if (!zone) return;
+  pendingSelection = true;
   const selection = { zone, from: from.value, to: to.value };
   const update = routeUpdates.then(async () => {
     if (request !== routeVersion) return null;
-    const response = await fetch("/api/overlay/route", {
+    const response = await fetch(testWalk ? "/api/test/route" : "/api/overlay/route", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(selection),
@@ -131,6 +134,8 @@ async function selectRoute() {
     draw();
   } catch (error) {
     if (request === routeVersion) byId("route-status").textContent = error.message;
+  } finally {
+    if (request === routeVersion) pendingSelection = false;
   }
 }
 
@@ -160,7 +165,8 @@ canvas.addEventListener("pointerup", (event) => {
       return Math.hypot(x - point[0], y - point[1]) < 13;
     });
     if (hit) {
-      if (!from.value || to.value) { from.value = hit.id; to.value = ""; }
+      if (testWalk) { to.value = hit.id; }
+      else if (!from.value || to.value) { from.value = hit.id; to.value = ""; }
       else { to.value = hit.id; }
       selectRoute();
     }
@@ -175,6 +181,14 @@ new ResizeObserver(draw).observe(canvas);
 async function poll() {
   try {
     const state = await api("/api/state");
+    const test = state.navigation_test;
+    if (test && !testWalk) {
+      testWalk = true;
+      byId("from-label").hidden = true;
+      byId("test-status").hidden = false;
+      byId("route-instructions").textContent =
+        "Выберите один выход. В игре нажмите F1 для запуска или остановки.";
+    }
     player = state.pos;
     byId("capture").textContent = state.status;
     byId("position").textContent = player
@@ -184,8 +198,10 @@ async function poll() {
     if (state.zone && zone !== state.zone) {
       zone = state.zone;
       map = null;
+      route = null;
+      byId("route-status").textContent = "";
       for (const select of [from, to]) select.replaceChildren(new Option("Выход", ""));
-      selectRoute();
+      if (!testWalk) selectRoute();
       try {
         map = await api("/api/map", { zone });
         byId("zone").textContent = `${zone} · ${map.name}`;
@@ -199,6 +215,11 @@ async function poll() {
       } catch (error) {
         byId("zone").textContent = error.message;
       }
+    }
+    if (test && !pendingSelection) {
+      route = test.route;
+      if (map) to.value = test.destination;
+      byId("test-status").textContent = test.status;
     }
     draw();
   } catch {

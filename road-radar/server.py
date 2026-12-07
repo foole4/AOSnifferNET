@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from maps import MapCatalog
+from navigation_test import NavigationTest
 
 HERE = Path(__file__).resolve().parent
 LINE = re.compile(r"^\[(onResponse|onRequest|onEvent)\]\[\d+\]\s+(\w+):\s+(\{.*\})$")
@@ -131,10 +132,11 @@ class Capture:
         self.update(pos=None, status=f"Сниффер завершился (код {code}) · см. окно start.bat")
 
 
-def handler_for(catalog, capture):
+def handler_for(catalog, capture, navigation_test=None):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            if self.path != "/api/overlay/route":
+            if self.path != "/api/overlay/route" and (
+                    self.path != "/api/test/route" or navigation_test is None):
                 self.send_error(404)
                 return
             if self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}":
@@ -145,12 +147,18 @@ def handler_for(catalog, capture):
                 if not 0 < length <= 4096:
                     raise ValueError("Некорректный запрос маршрута")
                 selection = json.loads(self.rfile.read(length))
-                zone, source, destination = (selection.get(key) for key in ("zone", "from", "to"))
-                if not all(isinstance(value, str) for value in (zone, source, destination)):
+                zone, destination = (selection.get(key) for key in ("zone", "to"))
+                if not all(isinstance(value, str) for value in (zone, destination)):
                     raise ValueError("Некорректный запрос маршрута")
-                capture.publish_route(zone, None)
-                route = catalog.route(zone, source, destination) if source and destination and source != destination else None
-                capture.publish_route(zone, route)
+                if self.path == "/api/test/route":
+                    route = navigation_test.select(zone, destination)
+                else:
+                    source = selection.get("from")
+                    if not isinstance(source, str):
+                        raise ValueError("Некорректный запрос маршрута")
+                    capture.publish_route(zone, None)
+                    route = catalog.route(zone, source, destination) if source and destination and source != destination else None
+                    capture.publish_route(zone, route)
                 self.send_bytes(json.dumps(route).encode(), "application/json")
             except (AttributeError, ValueError) as error:
                 self.send_bytes(json.dumps({"error": str(error)}).encode(), "application/json", 422)
@@ -161,6 +169,8 @@ def handler_for(catalog, capture):
             try:
                 if url.path == "/api/state":
                     response = capture.snapshot()
+                    if navigation_test is not None:
+                        response["navigation_test"] = navigation_test.snapshot(response["zone"])
                 elif url.path == "/api/overlay":
                     response = capture.overlay_snapshot()
                 elif url.path == "/api/map":
@@ -206,7 +216,10 @@ def main():
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--overlay", choices=("calibrate", "route"))
+    parser.add_argument("--test-walk", action="store_true")
     args = parser.parse_args()
+    if args.test_walk and not args.demo and sys.platform != "win32":
+        parser.error("The movement test requires Windows.")
     if args.overlay and sys.platform != "win32":
         parser.error("The desktop overlay requires Windows.")
     if args.overlay == "route" and not (HERE / "overlay-settings.json").is_file():
@@ -217,9 +230,11 @@ def main():
         parser.error("Pass the path to AOSnifferNET.exe using --sniffer.")
     catalog = MapCatalog(args.data)
     capture = Capture()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture)) as server:
+    navigation_test = NavigationTest(catalog, capture) if args.test_walk else None
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture, navigation_test)) as server:
         child = None
         overlay = None
+        driver = None
         try:
             if args.demo:
                 capture.update(zone="0201", pos=[40, 60], status="Демо · тестовая позиция")
@@ -242,12 +257,21 @@ def main():
             print(f"Albion Road Radar: {address}", flush=True)
             if args.overlay:
                 overlay = subprocess.Popen([sys.executable, str(HERE / "overlay.py"), args.overlay, address])
+            if navigation_test is not None and not args.demo:
+                import ctypes
+                ctypes.windll.user32.SetProcessDPIAware()
+                driver = threading.Thread(target=navigation_test.run)
+                driver.start()
+                print("[test] F1 in Albion Online to start or stop.", flush=True)
             if not args.no_browser:
                 webbrowser.open(address)
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            if driver is not None:
+                navigation_test.stopped.set()
+                driver.join()
             if overlay is not None and overlay.poll() is None:
                 overlay.terminate()
                 overlay.wait()

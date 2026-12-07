@@ -121,6 +121,34 @@ class MapCatalog:
 
     def route(self, zone, source, destination):
         data = self.load(zone)
+        exits = {entry["id"]: entry for entry in data["exits"]}
+        if source not in exits or destination not in exits:
+            raise ValueError("Выберите два выхода на карте")
+        return self._route(data, exits[source], exits[destination])
+
+    def route_from_position(self, zone, position, destination):
+        data = self.load(zone)
+        exit = next((entry for entry in data["exits"] if entry["id"] == destination), None)
+        if exit is None or "approach" not in exit:
+            raise ValueError("Выберите выход, у которого есть подход от дороги")
+        nodes = data["nodes"]
+        neighbors = defaultdict(list)
+        for a, b in data["edges"] + data["joins"]:
+            neighbors[a].append(b)
+            neighbors[b].append(a)
+        reachable = set(exit["approach"]["edge"])
+        pending = list(reachable)
+        while pending:
+            for adjacent in neighbors[pending.pop()]:
+                if adjacent not in reachable:
+                    reachable.add(adjacent)
+                    pending.append(adjacent)
+        candidates = ((project_on_edge(position, nodes[a], nodes[b]), (a, b))
+                      for a, b in data["edges"] if a in reachable)
+        anchor, edge = min(candidates, key=lambda item: (math.dist(position, item[0]), item[1]))
+        return self._route(data, {"pos": position, "approach": {"point": anchor, "edge": edge}}, exit)
+
+    def _route(self, data, source, destination):
         nodes = list(data["nodes"])
         graph = defaultdict(list)
 
@@ -133,10 +161,7 @@ class MapCatalog:
             connect(a, b)
         if not graph:
             raise ValueError("В этой зоне нет дорожного графа")
-        exits = {entry["id"]: entry for entry in data["exits"]}
-        if source not in exits or destination not in exits:
-            raise ValueError("Выберите два выхода на карте")
-        entries = [exits[source], exits[destination]]
+        entries = [source, destination]
         if any("approach" not in entry for entry in entries):
             raise ValueError("Один из выходов слишком далеко от дорожного графа")
         start, finish = len(nodes), len(nodes) + 1
