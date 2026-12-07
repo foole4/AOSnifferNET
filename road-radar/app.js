@@ -1,0 +1,189 @@
+const byId = (id) => document.getElementById(id);
+const canvas = byId("map");
+const ctx = canvas.getContext("2d");
+const [from, to] = [byId("from"), byId("to")];
+let map = null;
+let zone = null;
+let player = null;
+let route = null;
+let routeVersion = 0;
+let scale = 1;
+let offset = [0, 0];
+let drag = null;
+
+async function api(path, params = {}) {
+  const response = await fetch(path + "?" + new URLSearchParams(params));
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.error ?? response.statusText);
+  return body;
+}
+
+function project([x, z]) {
+  return [offset[0] + x * scale, offset[1] - z * scale];
+}
+
+function line(points, color, width = 1, dash = []) {
+  if (points.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(...project(points[0]));
+  for (const point of points.slice(1)) ctx.lineTo(...project(point));
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.setLineDash(dash);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function draw() {
+  const { clientWidth: width, clientHeight: height } = canvas;
+  const pixelRatio = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(width * pixelRatio) || canvas.height !== Math.round(height * pixelRatio)) {
+    canvas.width = Math.round(width * pixelRatio);
+    canvas.height = Math.round(height * pixelRatio);
+  }
+  ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const step = 32;
+  ctx.beginPath();
+  for (let x = ((offset[0] % step) + step) % step; x < width; x += step) {
+    ctx.moveTo(x, 0); ctx.lineTo(x, height);
+  }
+  for (let y = ((offset[1] % step) + step) % step; y < height; y += step) {
+    ctx.moveTo(0, y); ctx.lineTo(width, y);
+  }
+  ctx.strokeStyle = "#293931";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  if (!map) return;
+  for (const [a, b] of map.edges) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2);
+  for (const [a, b] of map.joins) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2, [2, 2]);
+  if (route) {
+    line(route.points, "#7ded9b", 4);
+    for (const approach of route.approaches) line(approach, "#7ded9b", 2, [4, 4]);
+  }
+  map.exits.forEach((exit, index) => {
+    const [x, y] = project(exit.pos);
+    ctx.fillStyle = [from.value, to.value].includes(exit.id) ? "#7ded9b" : "#ffd796";
+    ctx.beginPath();
+    ctx.moveTo(x, y - 7); ctx.lineTo(x + 7, y);
+    ctx.lineTo(x, y + 7); ctx.lineTo(x - 7, y);
+    ctx.fill();
+    ctx.font = "12px system-ui";
+    ctx.fillText(String(index + 1), x + 10, y - 7);
+  });
+  if (player) {
+    ctx.beginPath();
+    ctx.arc(...project(player), 7, 0, Math.PI * 2);
+    ctx.fillStyle = "#50e0ff";
+    ctx.fill();
+    ctx.strokeStyle = "#0e222c";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+}
+
+function fit() {
+  const points = map ? [...map.bounds, ...map.nodes, ...map.exits.map((exit) => exit.pos)] : [];
+  if (!points.length && player) points.push(player);
+  if (points.length) {
+    const xs = points.map((point) => point[0]);
+    const zs = points.map((point) => point[1]);
+    const [left, right] = [Math.min(...xs), Math.max(...xs)];
+    const [bottom, top] = [Math.min(...zs), Math.max(...zs)];
+    scale = Math.max(0.02, Math.min((canvas.clientWidth - 64) / Math.max(right - left, 20),
+      (canvas.clientHeight - 64) / Math.max(top - bottom, 20)));
+    offset = [(canvas.clientWidth - (left + right) * scale) / 2,
+      (canvas.clientHeight + (bottom + top) * scale) / 2];
+  }
+  draw();
+}
+
+async function selectRoute() {
+  const request = ++routeVersion;
+  route = null;
+  byId("route-status").textContent = "";
+  draw();
+  if (!from.value || !to.value || from.value === to.value) return;
+  try {
+    const result = await api("/api/route", { zone, from: from.value, to: to.value });
+    if (request !== routeVersion) return;
+    route = result;
+    byId("route-status").textContent =
+      `По дорогам: ${route.distance} ед. Пунктир у выходов — подходы без проверки проходимости.`;
+    draw();
+  } catch (error) {
+    if (request === routeVersion) byId("route-status").textContent = error.message;
+  }
+}
+
+canvas.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  const next = Math.min(30, Math.max(0.02, scale * Math.exp(-event.deltaY * 0.001)));
+  const cursor = [event.offsetX, event.offsetY];
+  offset = offset.map((value, axis) => cursor[axis] + (value - cursor[axis]) * next / scale);
+  scale = next;
+  draw();
+}, { passive: false });
+canvas.addEventListener("pointerdown", (event) => {
+  drag = { start: [event.offsetX, event.offsetY], offset: [...offset] };
+  canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener("pointermove", (event) => {
+  if (!drag) return;
+  offset = [drag.offset[0] + event.offsetX - drag.start[0], drag.offset[1] + event.offsetY - drag.start[1]];
+  draw();
+});
+canvas.addEventListener("pointercancel", () => { drag = null; });
+canvas.addEventListener("pointerup", (event) => {
+  const point = [event.offsetX, event.offsetY];
+  if (drag && Math.hypot(point[0] - drag.start[0], point[1] - drag.start[1]) < 5) {
+    const hit = map?.exits.find((exit) => {
+      const [x, y] = project(exit.pos);
+      return Math.hypot(x - point[0], y - point[1]) < 13;
+    });
+    if (hit) {
+      if (!from.value || to.value) { from.value = hit.id; to.value = ""; }
+      else { to.value = hit.id; }
+      selectRoute();
+    }
+  }
+  drag = null;
+});
+byId("fit").addEventListener("click", fit);
+from.addEventListener("change", selectRoute);
+to.addEventListener("change", selectRoute);
+new ResizeObserver(draw).observe(canvas);
+
+async function poll() {
+  try {
+    const state = await api("/api/state");
+    player = state.pos;
+    byId("capture").textContent = state.status;
+    byId("position").textContent = player
+      ? player.map((coordinate) => coordinate.toFixed(1)).join(", ") +
+        (state.updated ? ` · ${new Date(state.updated * 1000).toLocaleTimeString()}` : "")
+      : "—";
+    if (state.zone && zone !== state.zone) {
+      zone = state.zone;
+      map = null;
+      for (const select of [from, to]) select.replaceChildren(new Option("Выход", ""));
+      selectRoute();
+      try {
+        map = await api("/api/map", { zone });
+        byId("zone").textContent = `${zone} · ${map.name}`;
+        for (const select of [from, to]) {
+          map.exits.forEach((exit, index) => select.add(new Option(`Выход ${index + 1}`, exit.id)));
+        }
+        fit();
+      } catch (error) {
+        byId("zone").textContent = error.message;
+      }
+    }
+    draw();
+  } catch {
+    byId("capture").textContent = "Связь с локальным сервером потеряна";
+  } finally {
+    setTimeout(poll, 300);
+  }
+}
+poll();

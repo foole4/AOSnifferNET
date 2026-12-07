@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Albion Road Radar</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div><h1>Albion Road Radar</h1><p id="zone">Ожидаем данные зоны</p></div>
+    <button id="fit" type="button">Вся карта</button>
+  </header>
+  <main>
+    <section class="map" aria-label="Карта дорог">
+      <canvas id="map" aria-label="Дороги, выходы и позиция персонажа"></canvas>
+      <div class="legend"><span>● Персонаж</span><span>◆ Выход</span><span>━ Маршрут</span></div>
+    </section>
+    <aside>
+      <h2>Маршрут</h2>
+      <p>Выберите два выхода на карте или в списках.</p>
+      <label>Откуда<select id="from"><option value="">Выход</option></select></label>
+      <label>Куда<select id="to"><option value="">Выход</option></select></label>
+      <p id="route-status" role="status"></p>
+      <hr>
+      <h2>Позиция</h2>
+      <p id="position">—</p>
+      <p id="capture" role="status">Подключение…</p>
+    </aside>
+  </main>
+</body>
+</html>
