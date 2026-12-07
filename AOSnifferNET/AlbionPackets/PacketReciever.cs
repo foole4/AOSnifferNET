@@ -15,13 +15,14 @@ namespace AOSnifferNET
     {
         readonly PacketHandler photonParser;
         readonly Thread photonThread;
-        readonly string localIp;
+        readonly HashSet<IPAddress> localAddresses;
+        readonly HashSet<string> reportedGameDevices = new HashSet<string>();
         bool serverDetected = false;
 
         public PacketReciever()
         {
             this.photonParser = new PacketHandler();
-            this.localIp = GetLocalIPAddress();
+            this.localAddresses = GetLocalIPv4Addresses();
 
             try
             {
@@ -34,40 +35,17 @@ namespace AOSnifferNET
             }
         }
 
-        private string GetLocalIPAddress()
+        private static HashSet<IPAddress> GetLocalIPv4Addresses()
         {
-            var candidates = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(ni =>
-                    ni.OperationalStatus == OperationalStatus.Up &&
-                    ni.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
-                    ni.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
-                .SelectMany(ni => ni.GetIPProperties().UnicastAddresses)
-                .Where(addr =>
-                    addr.Address.AddressFamily == AddressFamily.InterNetwork &&
-                    !IPAddress.IsLoopback(addr.Address))
-                .Select(addr => addr.Address)
-                .ToList();
+            var addresses = new HashSet<IPAddress>(NetworkInterface.GetAllNetworkInterfaces()
+                .Where(network => network.OperationalStatus == OperationalStatus.Up)
+                .SelectMany(network => network.GetIPProperties().UnicastAddresses)
+                .Select(unicast => unicast.Address)
+                .Where(address => address.AddressFamily == AddressFamily.InterNetwork &&
+                    !IPAddress.IsLoopback(address)));
 
-            var preferred = candidates
-                .OrderByDescending(ip => GetIPPriority(ip))
-                .FirstOrDefault();
-
-            if (preferred == null)
-                throw new Exception("No se pudo determinar la IP local.");
-
-            Console.WriteLine($"Local IP detected: {preferred}");
-            return preferred.ToString();
-        }
-
-        private int GetIPPriority(IPAddress ip)
-        {
-            var bytes = ip.GetAddressBytes();
-
-            if (bytes[0] == 192 && bytes[1] == 168) return 3; // Red doméstica/corporativa típica
-            if (bytes[0] == 10) return 2; // Red corporativa amplia
-            if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return 1; // Privado legítimo (excluye Docker/VMs)
-
-            return 0; // Pública, Docker u otras
+            Console.WriteLine($"Local IPv4 addresses: {string.Join(", ", addresses)}");
+            return addresses;
         }
 
         private void CreateListener()
@@ -175,24 +153,32 @@ namespace AOSnifferNET
         {
             try
             {
-                var packet = Packet.ParsePacket(e.GetPacket().LinkLayerType, e.GetPacket().Data);
+                var raw = e.GetPacket();
+                var packet = Packet.ParsePacket(raw.LinkLayerType, raw.Data);
                 UdpPacket udp_packet = packet.Extract<UdpPacket>();
 
                 if (udp_packet != null)
                 {
-                    if (packet.PayloadPacket is IPv4Packet ip_packet)
+                    if (udp_packet.ParentPacket is IPv4Packet ip_packet)
                     {
-                        if (ip_packet.SourceAddress.ToString() != this.localIp &&
-                            ip_packet.DestinationAddress.ToString() != this.localIp)
+                        bool sourceIsLocal = this.localAddresses.Contains(ip_packet.SourceAddress);
+                        if (!sourceIsLocal && !this.localAddresses.Contains(ip_packet.DestinationAddress))
                         {
                             return;
                         }
 
                         if (udp_packet.SourcePort == 5056 || udp_packet.DestinationPort == 5056)
                         {
+                            var device = (ILiveDevice)sender;
+                            lock (reportedGameDevices)
+                            {
+                                if (reportedGameDevices.Add(device.Name))
+                                    Console.WriteLine($"Game UDP 5056 detected on: {device.Description}");
+                            }
+
                             if (!serverDetected)
                             {
-                                string gameServerIP = ip_packet.SourceAddress.ToString() == this.localIp
+                                string gameServerIP = sourceIsLocal
                                     ? ip_packet.DestinationAddress.ToString()
                                     : ip_packet.SourceAddress.ToString();
                                 Console.WriteLine(gameServerIP.ToString());
@@ -217,15 +203,12 @@ namespace AOSnifferNET
                         }
                         else if (udp_packet.SourcePort == 5055 || udp_packet.DestinationPort == 5055)
                         {
-                            if (packet.PayloadPacket is IPv4Packet ip_pkt)
+                            if (ip_packet.SourceAddress.ToString() == "5.188.125.60" ||
+                                ip_packet.SourceAddress.ToString() == "5.45.187.118")
                             {
-                                if (ip_pkt.SourceAddress.ToString() == "5.188.125.60" ||
-                                    ip_pkt.SourceAddress.ToString() == "5.45.187.118")
-                                {
-                                    var output = new StreamWriter(Console.OpenStandardOutput());
-                                    output.WriteLine("[onLogin][{\"status\":\"New Packet\"}]");
-                                    output.Flush();
-                                }
+                                var output = new StreamWriter(Console.OpenStandardOutput());
+                                output.WriteLine("[onLogin][{\"status\":\"New Packet\"}]");
+                                output.Flush();
                             }
                         }
                     }

@@ -41,7 +41,7 @@ class Capture:
                     status = self.state["status"]
                     if status.startswith("Сниффер запущен"):
                         self.state["status"] = "Сниффер пытается открыть сетевой адаптер · ожидаем Join"
-            elif line.startswith(("[ServerRegion]", "[onLogin]")) and not self.snapshot()["zone"]:
+            elif line.startswith(("[ServerRegion]", "[onLogin]", "Game UDP 5056 detected on:")) and not self.snapshot()["zone"]:
                 self.update(status="Игровой трафик обнаружен · ожидаем Join")
             return
         kind, event, payload = match.groups()
