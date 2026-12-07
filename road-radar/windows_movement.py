@@ -91,6 +91,8 @@ class WindowsMovement:
         if not self.user.GetClientRect(self.window, ctypes.byref(bounds)):
             raise OSError("Не удалось определить размер окна игры.")
         point = wintypes.POINT(bounds.right // 2 + dx, bounds.bottom // 2 + dy)
+        if not (0 <= point.x < bounds.right and 0 <= point.y < bounds.bottom):
+            raise TestStopped("Рассчитанная точка курсора вне окна Albion Online.")
         if not self.user.ClientToScreen(self.window, ctypes.byref(point)):
             raise OSError("Не удалось определить положение окна игры.")
         target = point.x, point.y

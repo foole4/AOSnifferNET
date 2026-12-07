@@ -22,21 +22,37 @@ class TestStopped(Exception):
     pass
 
 
-def calibration_axes(right, down):
+def calibration_axes(x_positive, x_negative, y_positive, y_negative):
+    right = tuple((a - b) / 2 for a, b in zip(x_positive, x_negative))
+    down = tuple((a - b) / 2 for a, b in zip(y_positive, y_negative))
+    bias_x = tuple((a + b) / 2 for a, b in zip(x_positive, x_negative))
+    bias_y = tuple((a + b) / 2 for a, b in zip(y_positive, y_negative))
     right_length, down_length = math.hypot(*right), math.hypot(*down)
     determinant = right[0] * down[1] - right[1] * down[0]
-    if abs(determinant) < .35 * right_length * down_length:
+    if min(right_length, down_length) < PROBE_DISTANCE or abs(determinant) < .35 * right_length * down_length:
         raise TestStopped("Калибровка: движение слабое или направления совпали. Выберите открытое место.")
-    return right, down, determinant
+    disagreement = math.dist(bias_x, bias_y)
+    if disagreement > max(.75, .35 * (right_length + down_length)):
+        raise TestStopped(f"Калибровка: четыре пробы не согласуются (расхождение {disagreement:.2f} ед.).")
+    bias = tuple((a + b) / 2 for a, b in zip(bias_x, bias_y))
+    axes = right, down, determinant
+    center = invert_axes(axes, (-bias[0], -bias[1]))
+    return axes, center, disagreement
 
 
-def cursor_direction(axes, position, waypoint):
+def invert_axes(axes, displacement):
     right, down, determinant = axes
-    x, y = waypoint[0] - position[0], waypoint[1] - position[1]
-    cursor_x = (x * down[1] - y * down[0]) / determinant
-    cursor_y = (y * right[0] - x * right[1]) / determinant
-    scale = CURSOR_RADIUS / math.hypot(cursor_x, cursor_y)
-    return round(cursor_x * scale), round(cursor_y * scale)
+    x, y = displacement
+    return ((x * down[1] - y * down[0]) / determinant,
+            (y * right[0] - x * right[1]) / determinant)
+
+
+def cursor_direction(axes, center, position, waypoint):
+    displacement = tuple(b - a for a, b in zip(position, waypoint))
+    direction = invert_axes(axes, displacement)
+    scale = CURSOR_RADIUS / math.hypot(*direction)
+    return tuple(round(value * scale + shift * CURSOR_RADIUS)
+                 for value, shift in zip(direction, center))
 
 
 class RouteFollower:
@@ -190,28 +206,15 @@ class NavigationTest:
         raise TestStopped("Калибровка: координаты не стабилизировались за 2,5 с. Дождитесь остановки и нажмите F1.")
 
     def probe_axis(self, selection, movement, offset, axis):
-        vectors = []
+        displacements = []
         for sign in (1, -1):
             before, after = self.pulse(selection, movement, tuple(sign * value for value in offset),
                                        label=f"calibration {axis}{sign:+d}", wait_until_still=True)
             length = math.dist(before, after)
-            self.log.info("calibration %s%+d: delta=%s length=%.3f accepted=%s",
-                          axis, sign, tuple(b - a for a, b in zip(before, after)), length,
-                          length >= PROBE_DISTANCE)
-            if length >= PROBE_DISTANCE:
-                vectors.append(tuple(sign * (b - a) / length for a, b in zip(before, after)))
-        if not vectors:
-            raise TestStopped(f"Калибровка остановлена: по оси {axis} нет движения в обе стороны.")
-        if len(vectors) == 2:
-            agreement = sum(a * b for a, b in zip(*vectors))
-            self.log.info("calibration %s: sign-corrected vectors=%s agreement=%.3f min=0.5",
-                          axis, vectors, agreement)
-            if agreement < .5:
-                raise TestStopped(f"Калибровка: пробы по оси {axis} противоречат друг другу.")
-        axis_vector = tuple(sum(components) / len(vectors) for components in zip(*vectors))
-        self.report(f"Калибровка {axis}: {len(vectors)}/2 проб, направление "
-                    f"({axis_vector[0]:+.2f}, {axis_vector[1]:+.2f}).")
-        return axis_vector
+            delta = tuple(b - a for a, b in zip(before, after))
+            self.log.info("calibration %s%+d: delta=%s length=%.3f", axis, sign, delta, length)
+            displacements.append(delta)
+        return displacements
 
     def drive(self, movement):
         with self.lock:
@@ -230,11 +233,11 @@ class NavigationTest:
         self.report("Калибровка ПКМ: короткие пробы вправо, влево, вниз и вверх.", route)
         self.wait_for_still(lambda: self.telemetry(selection, movement, latest=10),
                             self.telemetry(selection, movement, latest=10), "before calibration")
-        right = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
-        down = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
-        self.log.info("calibration basis: X=%s Y=%s det=%.4f", right, down,
-                      right[0] * down[1] - right[1] * down[0])
-        axes = calibration_axes(right, down)
+        x_probes = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
+        y_probes = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
+        axes, center, disagreement = calibration_axes(*x_probes, *y_probes)
+        self.log.info("calibration basis: X=%s Y=%s det=%.4f aim_center_offset_px=%s disagreement=%.3f",
+                      *axes, tuple(value * CURSOR_RADIUS for value in center), disagreement)
         state = self.telemetry(selection, movement)
         with self.lock:
             if selection != self.selection:
@@ -262,7 +265,7 @@ class NavigationTest:
             # Issue a fresh press after aiming. Some clients keep the original
             # destination when the cursor moves during a held button.
             before, after = self.pulse(
-                selection, movement, cursor_direction(axes, state["pos"], target),
+                selection, movement, cursor_direction(axes, center, state["pos"], target),
                 distance=min(1.5, math.dist(state["pos"], target) - .5), settle=.12, latest=2,
                 label=f"route point {follower.index}")
             direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
