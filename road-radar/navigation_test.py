@@ -12,6 +12,8 @@ ARRIVAL_RADIUS = 2
 CURSOR_RADIUS = 40
 PROBE_HOLD = .35
 PROBE_SETTLE = .30
+PROBE_SETTLE_LIMIT = 2.5
+STATIONARY_TOLERANCE = .10
 PROBE_DISTANCE = .6
 LOG_PATH = Path(__file__).with_name("navigation-test.log")
 
@@ -126,7 +128,7 @@ class NavigationTest:
         return state
 
     def pulse(self, selection, movement, offset, *, distance=PROBE_DISTANCE,
-              settle=PROBE_SETTLE, latest=10, label="calibration"):
+              settle=.12, latest=10, label="calibration", wait_until_still=False):
         start = self.telemetry(selection, movement, latest=latest)
         end = start
         began = time.monotonic()
@@ -155,10 +157,13 @@ class NavigationTest:
             finally:
                 movement.release()
                 self.log.info("%s RMB up: held_ms=%.0f", label, 1000 * (time.monotonic() - pressed))
-            deadline = time.monotonic() + settle
-            while (remaining := deadline - time.monotonic()) > 0:
-                self.stopped.wait(min(.025, remaining))
-                end = read_sample()
+            if wait_until_still:
+                end = self.wait_for_still(read_sample, end, label)
+            else:
+                deadline = time.monotonic() + settle
+                while (remaining := deadline - time.monotonic()) > 0:
+                    self.stopped.wait(min(.025, remaining))
+                    end = read_sample()
         finally:
             self.log.info("%s pulse result: end=%s displacement=%.3f elapsed_ms=%.0f "
                           "samples_(unix_time,pos)=%s",
@@ -166,11 +171,29 @@ class NavigationTest:
                           1000 * (time.monotonic() - began), samples)
         return start["pos"], end["pos"]
 
+    def wait_for_still(self, read_sample, end, label):
+        began = last_motion = time.monotonic()
+        anchor = end["pos"]
+        while time.monotonic() - began < PROBE_SETTLE_LIMIT:
+            self.stopped.wait(.025)
+            end = read_sample()
+            now = time.monotonic()
+            if math.dist(anchor, end["pos"]) > STATIONARY_TOLERANCE:
+                anchor = end["pos"]
+                last_motion = now
+            if now - last_motion >= PROBE_SETTLE:
+                self.log.info("%s position stable: pos=%s settle_ms=%.0f",
+                              label, end["pos"], 1000 * (now - began))
+                return end
+        self.log.info("%s position did not settle: pos=%s settle_limit=%.1f",
+                      label, end["pos"], PROBE_SETTLE_LIMIT)
+        raise TestStopped("Калибровка: координаты не стабилизировались за 2,5 с. Дождитесь остановки и нажмите F1.")
+
     def probe_axis(self, selection, movement, offset, axis):
         vectors = []
         for sign in (1, -1):
             before, after = self.pulse(selection, movement, tuple(sign * value for value in offset),
-                                       label=f"calibration {axis}{sign:+d}")
+                                       label=f"calibration {axis}{sign:+d}", wait_until_still=True)
             length = math.dist(before, after)
             self.log.info("calibration %s%+d: delta=%s length=%.3f accepted=%s",
                           axis, sign, tuple(b - a for a, b in zip(before, after)), length,
@@ -205,6 +228,8 @@ class NavigationTest:
             self.report("Персонаж уже у выбранного выхода.", route)
             return
         self.report("Калибровка ПКМ: короткие пробы вправо, влево, вниз и вверх.", route)
+        self.wait_for_still(lambda: self.telemetry(selection, movement, latest=10),
+                            self.telemetry(selection, movement, latest=10), "before calibration")
         right = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
         down = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
         self.log.info("calibration basis: X=%s Y=%s det=%.4f", right, down,
