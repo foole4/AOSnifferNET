@@ -1,4 +1,7 @@
 import math
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import threading
 import time
 
@@ -10,6 +13,7 @@ CURSOR_RADIUS = 40
 PROBE_HOLD = .35
 PROBE_SETTLE = .30
 PROBE_DISTANCE = .6
+LOG_PATH = Path(__file__).with_name("navigation-test.log")
 
 
 class TestStopped(Exception):
@@ -69,6 +73,8 @@ class NavigationTest:
         self.selection = None
         self.status = "Выберите один выход. F1 в игре — запуск/стоп."
         self.route = None
+        self.log = logging.Logger("road-radar.navigation")
+        self.log.addHandler(logging.NullHandler())
 
     def select(self, zone, destination):
         state = self.capture.snapshot()
@@ -101,6 +107,7 @@ class NavigationTest:
             if route is not None:
                 self.route = route
         print(f"[test] {message}", flush=True)
+        self.log.info("%s", message)
 
     def telemetry(self, selection, movement, latest=2):
         if self.stopped.is_set() or movement.hotkey_pressed():
@@ -113,40 +120,71 @@ class NavigationTest:
         if state["zone"] != selection[0]:
             raise TestStopped("Зона сменилась. Выберите выход на новой карте.")
         if state["pos"] is None or not state["updated"] or time.time() - state["updated"] > latest:
+            self.log.info("telemetry stale: pos=%s updated=%s now=%.3f max_age=%.2f",
+                          state["pos"], state["updated"], time.time(), latest)
             raise TestStopped("Нет свежих координат. Пройдите немного вручную и запустите снова.")
         return state
 
     def pulse(self, selection, movement, offset, *, distance=PROBE_DISTANCE,
-              settle=PROBE_SETTLE, latest=10):
+              settle=PROBE_SETTLE, latest=10, label="calibration"):
         start = self.telemetry(selection, movement, latest=latest)
-        movement.steer(*offset)
         end = start
-        deadline = time.monotonic() + PROBE_HOLD
+        began = time.monotonic()
+        samples = [(start["updated"], start["pos"])]
+        self.log.info("%s pulse requested: offset_px=%s start=%s distance_limit=%.2f",
+                      label, offset, start["pos"], distance)
+
+        def read_sample():
+            state = self.telemetry(selection, movement, latest=latest)
+            sample = (state["updated"], state["pos"])
+            if sample != samples[-1]:
+                samples.append(sample)
+            return state
+
         try:
+            movement.steer(*offset)
+            pressed = time.monotonic()
+            self.log.info("%s RMB down: cursor_screen_px=%s", label, movement.cursor)
+            deadline = pressed + PROBE_HOLD
+            try:
+                while (remaining := deadline - time.monotonic()) > 0:
+                    self.stopped.wait(min(.025, remaining))
+                    end = read_sample()
+                    if math.dist(start["pos"], end["pos"]) >= distance:
+                        break
+            finally:
+                movement.release()
+                self.log.info("%s RMB up: held_ms=%.0f", label, 1000 * (time.monotonic() - pressed))
+            deadline = time.monotonic() + settle
             while (remaining := deadline - time.monotonic()) > 0:
                 self.stopped.wait(min(.025, remaining))
-                end = self.telemetry(selection, movement, latest=latest)
-                if math.dist(start["pos"], end["pos"]) >= distance:
-                    break
+                end = read_sample()
         finally:
-            movement.release()
-        deadline = time.monotonic() + settle
-        while (remaining := deadline - time.monotonic()) > 0:
-            self.stopped.wait(min(.025, remaining))
-            end = self.telemetry(selection, movement, latest=latest)
+            self.log.info("%s pulse result: end=%s displacement=%.3f elapsed_ms=%.0f "
+                          "samples_(unix_time,pos)=%s",
+                          label, end["pos"], math.dist(start["pos"], end["pos"]),
+                          1000 * (time.monotonic() - began), samples)
         return start["pos"], end["pos"]
 
     def probe_axis(self, selection, movement, offset, axis):
         vectors = []
         for sign in (1, -1):
-            before, after = self.pulse(selection, movement, tuple(sign * value for value in offset))
+            before, after = self.pulse(selection, movement, tuple(sign * value for value in offset),
+                                       label=f"calibration {axis}{sign:+d}")
             length = math.dist(before, after)
+            self.log.info("calibration %s%+d: delta=%s length=%.3f accepted=%s",
+                          axis, sign, tuple(b - a for a, b in zip(before, after)), length,
+                          length >= PROBE_DISTANCE)
             if length >= PROBE_DISTANCE:
                 vectors.append(tuple(sign * (b - a) / length for a, b in zip(before, after)))
         if not vectors:
             raise TestStopped(f"Калибровка остановлена: по оси {axis} нет движения в обе стороны.")
-        if len(vectors) == 2 and sum(a * b for a, b in zip(*vectors)) < .5:
-            raise TestStopped(f"Калибровка: пробы по оси {axis} противоречат друг другу.")
+        if len(vectors) == 2:
+            agreement = sum(a * b for a, b in zip(*vectors))
+            self.log.info("calibration %s: sign-corrected vectors=%s agreement=%.3f min=0.5",
+                          axis, vectors, agreement)
+            if agreement < .5:
+                raise TestStopped(f"Калибровка: пробы по оси {axis} противоречат друг другу.")
         axis_vector = tuple(sum(components) / len(vectors) for components in zip(*vectors))
         self.report(f"Калибровка {axis}: {len(vectors)}/2 проб, направление "
                     f"({axis_vector[0]:+.2f}, {axis_vector[1]:+.2f}).")
@@ -155,18 +193,22 @@ class NavigationTest:
     def drive(self, movement):
         with self.lock:
             selection = self.selection
+        self.log.info("F1 start: selection=%s", selection)
         if not selection:
             raise TestStopped("Сначала выберите выход в браузере.")
         movement.claim_game()
         state = self.telemetry(selection, movement, latest=10)
         zone, destination = selection
         route = self.catalog.route_from_position(zone, state["pos"], destination)
+        self.log.info("route before probes: zone=%s exit=%s route=%s", zone, destination, route)
         if math.dist(state["pos"], route["approaches"][1][-1]) <= ARRIVAL_RADIUS:
             self.report("Персонаж уже у выбранного выхода.", route)
             return
         self.report("Калибровка ПКМ: короткие пробы вправо, влево, вниз и вверх.", route)
         right = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
         down = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
+        self.log.info("calibration basis: X=%s Y=%s det=%.4f", right, down,
+                      right[0] * down[1] - right[1] * down[0])
         axes = calibration_axes(right, down)
         state = self.telemetry(selection, movement)
         with self.lock:
@@ -174,12 +216,14 @@ class NavigationTest:
                 raise TestStopped("Цель сменилась во время калибровки.")
         route = self.catalog.route_from_position(zone, state["pos"], destination)
         follower = RouteFollower(route)
+        self.log.info("route after probes: waypoints=%s", follower.points)
         self.report("Калибровка завершена. Движение к выходу. F1 — стоп.", route)
         deadline = time.monotonic() + 240
         previous_target = None
         wrong_steps = 0
         while time.monotonic() < deadline:
             state = self.telemetry(selection, movement)
+            self.log.info("route check: position=%s index=%s", state["pos"], follower.index)
             target = follower.waypoint(state["pos"], time.monotonic())
             if target is None:
                 movement.release()
@@ -194,8 +238,11 @@ class NavigationTest:
             # destination when the cursor moves during a held button.
             before, after = self.pulse(
                 selection, movement, cursor_direction(axes, state["pos"], target),
-                distance=min(1.5, math.dist(state["pos"], target) - .5), settle=.12, latest=2)
+                distance=min(1.5, math.dist(state["pos"], target) - .5), settle=.12, latest=2,
+                label=f"route point {follower.index}")
             direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
+            self.log.info("route progress: target=%s remaining_before=%.3f remaining_after=%.3f dot=%.3f",
+                          target, math.dist(before, target), math.dist(after, target), direction)
             if direction < 0 and math.dist(before, after) >= .5 and math.dist(after, target) > ARRIVAL_RADIUS:
                 wrong_steps += 1
                 if wrong_steps >= 2:
@@ -208,14 +255,31 @@ class NavigationTest:
         from windows_movement import WindowsMovement
 
         try:
+            handler = RotatingFileHandler(LOG_PATH, maxBytes=1024 * 1024, backupCount=2, encoding="utf-8")
+        except OSError as error:
+            self.report(f"Не удалось открыть журнал {LOG_PATH}: {error}")
+            return
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        self.log.addHandler(handler)
+        self.log.setLevel(logging.INFO)
+        self.report(f"Журнал теста: {LOG_PATH}")
+        try:
             with WindowsMovement() as movement:
                 while not self.stopped.wait(.025):
                     if movement.hotkey_pressed():
                         try:
                             self.drive(movement)
                         except (OSError, ValueError, TestStopped) as error:
+                            self.log.info("F1 run stopped: %s: %s", type(error).__name__, error)
                             self.report(str(error))
                         finally:
                             movement.release()
         except OSError as error:
             self.report(str(error))
+        except Exception:
+            self.log.exception("Unexpected failure in the movement test")
+            self.report("Тест завершился с ошибкой. Подробности в navigation-test.log.")
+        finally:
+            self.log.info("Movement test closed")
+            self.log.removeHandler(handler)
+            handler.close()

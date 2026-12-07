@@ -3,3 +3,5 @@ __pycache__/
 
 /overlay-settings.json
 /overlay-settings.tmp
+
+/navigation-test.log*
