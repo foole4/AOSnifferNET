@@ -7,6 +7,9 @@ from maps import project_on_edge
 ROAD_TOLERANCE = 5
 ARRIVAL_RADIUS = 2
 CURSOR_RADIUS = 40
+PROBE_HOLD = .35
+PROBE_SETTLE = .30
+PROBE_DISTANCE = .6
 
 
 class TestStopped(Exception):
@@ -16,7 +19,7 @@ class TestStopped(Exception):
 def calibration_axes(right, down):
     right_length, down_length = math.hypot(*right), math.hypot(*down)
     determinant = right[0] * down[1] - right[1] * down[0]
-    if min(right_length, down_length) < 1 or abs(determinant) < .35 * right_length * down_length:
+    if min(right_length, down_length) < PROBE_DISTANCE or abs(determinant) < .35 * right_length * down_length:
         raise TestStopped("Калибровка: движение слабое или направления совпали. Выберите открытое место.")
     return right, down, determinant
 
@@ -117,20 +120,30 @@ class NavigationTest:
         start = self.telemetry(selection, movement, latest=10)
         movement.steer(*offset)
         end = start
-        deadline = time.monotonic() + .65
+        deadline = time.monotonic() + PROBE_HOLD
         try:
-            while time.monotonic() < deadline:
-                self.stopped.wait(.025)
+            while (remaining := deadline - time.monotonic()) > 0:
+                self.stopped.wait(min(.025, remaining))
                 end = self.telemetry(selection, movement, latest=10)
+                if math.dist(start["pos"], end["pos"]) >= PROBE_DISTANCE:
+                    break
         finally:
             movement.release()
-        deadline = time.monotonic() + .25
-        while time.monotonic() < deadline:
-            self.stopped.wait(.025)
+        deadline = time.monotonic() + PROBE_SETTLE
+        while (remaining := deadline - time.monotonic()) > 0:
+            self.stopped.wait(min(.025, remaining))
             end = self.telemetry(selection, movement, latest=10)
-        if end["updated"] <= start["updated"]:
-            raise TestStopped("После нажатия ПКМ сниффер не получил новых координат.")
         return tuple(b - a for a, b in zip(start["pos"], end["pos"]))
+
+    def probe_axis(self, selection, movement, offset, axis):
+        displacement = self.probe(selection, movement, offset)
+        if math.hypot(*displacement) >= PROBE_DISTANCE:
+            return displacement
+        self.report(f"Калибровка: по оси {axis} нет движения, короткая проба в обратную сторону.")
+        reverse = self.probe(selection, movement, tuple(-value for value in offset))
+        if math.hypot(*reverse) < PROBE_DISTANCE:
+            raise TestStopped(f"Калибровка остановлена: по оси {axis} нет движения в обе стороны.")
+        return tuple(-value for value in reverse)
 
     def drive(self, movement):
         with self.lock:
@@ -145,8 +158,8 @@ class NavigationTest:
             self.report("Персонаж уже у выбранного выхода.", route)
             return
         self.report("Калибровка ПКМ: пробное движение вправо и вниз от центра.", route)
-        right = self.probe(selection, movement, (CURSOR_RADIUS, 0))
-        down = self.probe(selection, movement, (0, CURSOR_RADIUS))
+        right = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
+        down = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
         axes = calibration_axes(right, down)
         state = self.telemetry(selection, movement)
         with self.lock:
