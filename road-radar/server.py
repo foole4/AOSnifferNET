@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -30,6 +31,7 @@ class Capture:
         self.state = {"zone": None, "pos": None, "updated": None, "status": "Ожидаем Join"}
         self.objects = {}
         self.route = None
+        self.moves = deque(maxlen=64)
 
     def update(self, **values):
         with self.lock:
@@ -41,7 +43,8 @@ class Capture:
 
     def overlay_snapshot(self):
         with self.lock:
-            return {**self.state, "objects": list(self.objects.values()), "route": self.route}
+            return {**self.state, "objects": list(self.objects.values()), "route": self.route,
+                    "moves": list(self.moves)}
 
     def publish_route(self, zone, route):
         with self.lock:
@@ -96,12 +99,18 @@ class Capture:
                         if self.state["zone"] != zone:
                             self.route = None
                         self.objects.clear()
+                        self.moves.clear()
                         self.state.update(zone=zone, pos=pos, updated=time.time(), status="Join")
                 else:
                     print("[radar] Join: missing zone", flush=True)
             elif event == "Move" and kind == "onRequest":
                 if self.snapshot()["zone"]:
-                    self.update(pos=pos, updated=time.time(), status="Move")
+                    now = time.time()
+                    target = data.get("target")
+                    with self.lock:
+                        self.state.update(pos=pos, updated=now, status="Move")
+                        self.moves.append({"time": now, "pos": pos,
+                                           "target": target if valid_point(target) else None})
                 else:
                     self.update(status="Сниффер получает Move · ожидаем Join для определения зоны")
         except (ValueError, TypeError, AttributeError, OverflowError):

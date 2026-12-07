@@ -7,8 +7,11 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 import sys
 import threading
+import time
 import tkinter as tk
 from urllib.request import urlopen
+
+from calibration import GuidedCalibration
 
 PROFILE = Path(__file__).with_name("overlay-settings.json")
 TRANSPARENT = "#ff00ff"
@@ -87,7 +90,7 @@ def listen_for_hotkey(stopped, toggle):
         user32.UnregisterHotKey(None, hotkey_id)
 
 
-def make_click_through(window):
+def make_click_through(window, enabled=True):
     user32 = ctypes.windll.user32
     user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
     user32.GetAncestor.restype = wintypes.HWND
@@ -101,10 +104,12 @@ def make_click_through(window):
     hwnd = user32.GetAncestor(window.winfo_id(), 2)
     style = user32.GetWindowLongW(hwnd, -20)
     # WS_EX_LAYERED + WS_EX_TRANSPARENT + WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW
-    user32.SetWindowLongW(hwnd, -20, style | 0x00080020 | 0x08000080)
+    blocked = 0x08000020  # WS_EX_TRANSPARENT + WS_EX_NOACTIVATE
+    desired = style | blocked | 0x00080080 if enabled else style & ~blocked
+    user32.SetWindowLongW(hwnd, -20, desired)
     applied = user32.GetWindowLongW(hwnd, -20)
-    if not hwnd or applied & 0x08080020 != 0x08080020:
-        raise RuntimeError("Не удалось включить пропуск мыши")
+    if not hwnd or applied & blocked != (blocked if enabled else 0):
+        raise RuntimeError("Не удалось переключить пропуск мыши")
     # Keep the window topmost without taking focus or changing its size.
     if not user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0033):
         raise RuntimeError("Не удалось закрепить оверлей")
@@ -118,6 +123,7 @@ class Overlay:
         self.stopped = threading.Event()
         self.toggle_requested = threading.Event()
         self.state = {}
+        self.automatic = None
         self.panel = tk.Tk()
         self.panel.withdraw()
         self.display = tk.Toplevel(self.panel)
@@ -147,7 +153,7 @@ class Overlay:
         if visible:
             self.display.deiconify()
             self.display.update_idletasks()
-            if self.calibrating:
+            if self.calibrating and not self.automatic:
                 self.panel.deiconify()
                 self.panel.lift()
             else:
@@ -195,11 +201,71 @@ class Overlay:
             tk.Checkbutton(panel, text=title, variable=value,
                            command=lambda k=key, v=value: self.change(k, v.get())).pack(anchor="w")
         tk.Button(panel, text="Сохранить", command=self.save).pack(fill="x")
+        self.auto_label = tk.StringVar(value="Автокалибровка")
+        tk.Button(panel, textvariable=self.auto_label, command=self.toggle_auto).pack(fill="x")
         tk.Button(panel, textvariable=self.toggle_label, command=self.toggle_visibility).pack(fill="x")
         tk.Label(panel, textvariable=self.feedback, wraplength=250).pack()
         self.canvas.bind("<ButtonPress-1>", self.start_drag)
         self.canvas.bind("<B1-Motion>", self.drag)
         self.canvas.bind("<MouseWheel>", self.zoom)
+
+    def toggle_auto(self):
+        if self.automatic:
+            self.finish_auto("Автокалибровка отменена.")
+        elif self.state.get("zone") and self.state.get("pos"):
+            self.automatic = GuidedCalibration(self.state["zone"], (self.width / 2, self.height / 2))
+            self.auto_label.set("Отменить автокалибровку")
+            self.feedback.set("Остановитесь на ровном месте. Вернитесь в игру и нажмите в круг.")
+            self.canvas.configure(bg=TRANSPARENT)
+            self.display.attributes("-alpha", 1., "-transparentcolor", TRANSPARENT)
+            self.set_visible(True)
+            self.buttons_down = True
+            self.read_mouse(self.automatic)
+        else:
+            self.feedback.set("Войдите в зону и дождитесь координат персонажа.")
+
+    def read_mouse(self, session):
+        if self.automatic is not session:
+            return
+        user32 = ctypes.windll.user32
+        down = bool((user32.GetAsyncKeyState(1) | user32.GetAsyncKeyState(2)) & 0x8000)
+        if down and not self.buttons_down and self.visible:
+            point = wintypes.POINT()
+            if user32.GetCursorPos(ctypes.byref(point)):
+                self.automatic.record_click(time.time() - .035, (point.x, point.y))
+        self.buttons_down = down
+        self.panel.after(12, self.read_mouse, session)
+
+    def finish_auto(self, message):
+        self.automatic = None
+        self.auto_label.set("Автокалибровка")
+        self.feedback.set(message)
+        self.display.attributes("-transparentcolor", "", "-alpha", self.settings["opacity"])
+        self.canvas.configure(bg="#253331")
+        make_click_through(self.display, enabled=False)
+        if self.visible:
+            self.panel.lift()
+
+    def advance_auto(self):
+        if self.state.get("zone") != self.automatic.zone or not self.state.get("pos"):
+            self.finish_auto("Потеряна позиция или изменилась зона. Запустите автокалибровку заново.")
+            return
+        try:
+            result = self.automatic.advance(self.state.get("moves", ()), time.time())
+        except ValueError as error:
+            self.finish_auto(str(error))
+            return
+        if result:
+            message, fit = result
+            if fit is None:
+                self.feedback.set(message)
+            else:
+                settings, error = fit
+                for key, value in settings.items():
+                    if key.startswith("flip_"):
+                        self.change(key, value)
+                    self.controls[key].set(value)
+                self.finish_auto(f"Готово, ошибка {error:.1f} px. Уточните настройки и нажмите «Сохранить».")
 
     def change(self, key, value):
         self.settings[key] = value
@@ -238,6 +304,8 @@ class Overlay:
             self.state = self.messages.get_nowait()
         except Empty:
             pass
+        if self.automatic:
+            self.advance_auto()
         if self.visible:
             self.draw()
         self.panel.after(50, self.refresh)
@@ -245,6 +313,16 @@ class Overlay:
     def draw(self):
         canvas = self.canvas
         canvas.delete("all")
+        if self.automatic:
+            x, y = self.automatic.guide
+            text = ("Ждём Move…" if self.automatic.click else
+                    "Дождитесь остановки и нажмите в круг" if self.automatic.index else
+                    "Нажмите в круг, чтобы начать")
+            canvas.create_oval(x-38, y-38, x+38, y+38, outline="#56ebff", width=3)
+            canvas.create_text(x, y, text=f"{self.automatic.index + 1}/5",
+                               fill="#56ebff", font=("Segoe UI", 15, "bold"))
+            canvas.create_text(x, y-56, text=text, fill="white", font=("Segoe UI", 12, "bold"))
+            return
         player = self.state.get("pos")
         origin = (self.width / 2 + self.settings["x"], self.height / 2 + self.settings["y"])
         if player:
