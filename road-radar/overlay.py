@@ -12,7 +12,7 @@ from urllib.request import urlopen
 
 PROFILE = Path(__file__).with_name("overlay-settings.json")
 TRANSPARENT = "#ff00ff"
-DEFAULT = {"x": 0, "y": 0, "sx": 12, "sy": 8, "angle": 0,
+DEFAULT = {"x": 0, "y": 0, "sx": 12, "sy": 8, "angle_x": 0, "angle_y": 0, "angle_z": 0,
            "shear": 0, "flip_x": False, "flip_y": False, "opacity": 0.60}
 
 
@@ -20,6 +20,8 @@ def load_profile(path, required=False):
     if not path.exists() and not required:
         return DEFAULT.copy()
     saved = json.loads(path.read_text(encoding="utf-8"))
+    if "angle_z" not in saved and "angle" in saved:
+        saved["angle_z"] = saved["angle"]
     settings = DEFAULT.copy()
     for key, value in settings.items():
         candidate = saved.get(key, value)
@@ -36,11 +38,14 @@ def load_profile(path, required=False):
 
 
 def project(point, player, origin, settings):
-    x, z = point[0] - player[0], point[1] - player[1]
-    angle = math.radians(settings["angle"])
-    sine, cosine = math.sin(angle), math.cos(angle)
-    horizontal = x * cosine - z * sine
-    vertical = x * sine + z * cosine
+    x, y = point[0] - player[0], point[1] - player[1]
+    pitch, yaw, roll = (math.radians(settings[f"angle_{axis}"]) for axis in "xyz")
+    # Rotate the ground plane about X, Y, then Z and project orthographically.
+    depth = y * math.sin(pitch)
+    y *= math.cos(pitch)
+    x = x * math.cos(yaw) + depth * math.sin(yaw)
+    horizontal = x * math.cos(roll) - y * math.sin(roll)
+    vertical = x * math.sin(roll) + y * math.cos(roll)
     sx = -settings["sx"] if settings["flip_x"] else settings["sx"]
     sy = -settings["sy"] if settings["flip_y"] else settings["sy"]
     return (origin[0] + horizontal * sx + vertical * settings["shear"],
@@ -63,6 +68,23 @@ def poll_state(address, messages, stopped):
         except Full:
             pass
         stopped.wait(0.10)
+
+
+def listen_for_hotkey(stopped, toggle):
+    user32 = ctypes.windll.user32
+    hotkey_id, wm_hotkey, vk_f8 = 1, 0x0312, 0x77
+    if not user32.RegisterHotKey(None, hotkey_id, 0x4000, vk_f8):  # MOD_NOREPEAT
+        print("[overlay] F8 is already in use. Use the calibration panel to toggle visibility.",
+              file=sys.stderr, flush=True)
+        return
+    try:
+        message = wintypes.MSG()
+        while not stopped.is_set():
+            if user32.PeekMessageW(ctypes.byref(message), None, wm_hotkey, wm_hotkey, 1):
+                toggle.set()
+            stopped.wait(0.025)
+    finally:
+        user32.UnregisterHotKey(None, hotkey_id)
 
 
 def make_click_through(window):
@@ -94,8 +116,11 @@ class Overlay:
         self.settings = load_profile(PROFILE, required=not self.calibrating)
         self.messages = Queue(maxsize=1)
         self.stopped = threading.Event()
+        self.toggle_requested = threading.Event()
         self.state = {}
-        self.display = tk.Tk()
+        self.panel = tk.Tk()
+        self.panel.withdraw()
+        self.display = tk.Toplevel(self.panel)
         self.display.withdraw()
         self.display.overrideredirect(True)
         self.width = self.display.winfo_screenwidth()
@@ -110,34 +135,59 @@ class Overlay:
             self.create_controls()
         else:
             self.display.attributes("-transparentcolor", TRANSPARENT)
-        self.display.deiconify()
-        if not self.calibrating:
-            self.display.update_idletasks()
-            make_click_through(self.display)
+        self.set_visible(True)
         threading.Thread(target=poll_state, args=(address, self.messages, self.stopped),
                          daemon=True).start()
+        self.hotkey = threading.Thread(target=listen_for_hotkey,
+                                       args=(self.stopped, self.toggle_requested), daemon=True)
+        self.hotkey.start()
+
+    def set_visible(self, visible):
+        self.visible = visible
+        if visible:
+            self.display.deiconify()
+            self.display.update_idletasks()
+            if self.calibrating:
+                self.panel.deiconify()
+                self.panel.lift()
+            else:
+                make_click_through(self.display)
+        else:
+            self.display.withdraw()
+        if self.calibrating:
+            self.toggle_label.set("Скрыть слой (F8)" if visible else "Показать слой (F8)")
+
+    def toggle_visibility(self):
+        self.set_visible(not self.visible)
 
     def create_controls(self):
-        panel = tk.Toplevel(self.display)
+        panel = self.panel
         panel.title("Калибровка Albion")
         panel.geometry("+18+18")
         panel.attributes("-topmost", True)
-        panel.protocol("WM_DELETE_WINDOW", self.display.destroy)
-        self.display.bind("<Escape>", lambda _: self.display.destroy())
-        panel.bind("<Escape>", lambda _: self.display.destroy())
+        panel.protocol("WM_DELETE_WINDOW", panel.destroy)
+        self.display.bind("<Escape>", lambda _: panel.destroy())
+        panel.bind("<Escape>", lambda _: panel.destroy())
         self.feedback = tk.StringVar(value="Перетащите карту или прокрутите колёсико")
+        self.toggle_label = tk.StringVar()
         self.controls = {}
-        for key, title, lo, hi, resolution in (
+        sliders = (
             ("sx", "Масштаб X", .25, 80, .25), ("sy", "Масштаб Y", .25, 80, .25),
-            ("angle", "Поворот", -180, 180, 1), ("shear", "Скос", -40, 40, .25),
+            ("angle_x", "Наклон X", -180, 180, .1),
+            ("angle_y", "Наклон Y", -180, 180, .1),
+            ("angle_z", "Поворот Z", -180, 180, .1),
+            ("shear", "Скос", -40, 40, .25),
             ("x", "Сдвиг X", -self.width // 2, self.width // 2, 1),
             ("y", "Сдвиг Y", -self.height // 2, self.height // 2, 1),
             ("opacity", "Видимость", .2, .9, .01),
-        ):
+        )
+        sliders_frame = tk.Frame(panel)
+        sliders_frame.pack()
+        for index, (key, title, lo, hi, resolution) in enumerate(sliders):
             value = tk.DoubleVar(value=self.settings[key])
             self.controls[key] = value
-            tk.Scale(panel, label=title, variable=value, from_=lo, to=hi, resolution=resolution,
-                     orient="horizontal", length=250).pack(anchor="w")
+            tk.Scale(sliders_frame, label=title, variable=value, from_=lo, to=hi, resolution=resolution,
+                     orient="horizontal", length=185).grid(row=index // 2, column=index % 2)
             value.trace_add("write", lambda *_, k=key, v=value: self.change(k, v.get()))
         for key, title in (("flip_x", "Отразить X"), ("flip_y", "Отразить Y")):
             value = tk.BooleanVar(value=self.settings[key])
@@ -145,6 +195,7 @@ class Overlay:
             tk.Checkbutton(panel, text=title, variable=value,
                            command=lambda k=key, v=value: self.change(k, v.get())).pack(anchor="w")
         tk.Button(panel, text="Сохранить", command=self.save).pack(fill="x")
+        tk.Button(panel, textvariable=self.toggle_label, command=self.toggle_visibility).pack(fill="x")
         tk.Label(panel, textvariable=self.feedback, wraplength=250).pack()
         self.canvas.bind("<ButtonPress-1>", self.start_drag)
         self.canvas.bind("<B1-Motion>", self.drag)
@@ -180,12 +231,16 @@ class Overlay:
             self.feedback.set("Профиль сохранён. Закройте радар и запустите start2.bat.")
 
     def refresh(self):
+        if self.toggle_requested.is_set():
+            self.toggle_requested.clear()
+            self.toggle_visibility()
         try:
             self.state = self.messages.get_nowait()
         except Empty:
             pass
-        self.draw()
-        self.display.after(50, self.refresh)
+        if self.visible:
+            self.draw()
+        self.panel.after(50, self.refresh)
 
     def draw(self):
         canvas = self.canvas
@@ -245,6 +300,7 @@ class Overlay:
             self.display.mainloop()
         finally:
             self.stopped.set()
+            self.hotkey.join()
 
 
 def main():
