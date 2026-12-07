@@ -10,7 +10,7 @@
 4. Для живого режима закройте демо через Ctrl+C. Если у вас уже есть рабочий сниффер, запустите `.\road-radar\start.bat "C:\путь\к\AOSnifferNET.exe"`. Оставьте библиотеки рядом с exe. При стандартной сборке Release достаточно `.\road-radar\start.bat`.
 5. Войдите в игровую зону после запуска карты. При необходимости перейдите в другую зону, чтобы сниффер получил `Join`. Пройдите немного по дороге и сравните положение голубой точки с игровой картой. Если захват выдаёт ошибку прав, используйте учётную запись с разрешением на захват Npcap.
 
-Чтобы собрать оригинальный сниффер, установите Visual Studio или Build Tools с MSBuild и .NET Framework 4.8 Developer Pack. В Developer Command Prompt из корня выполните `msbuild AOSnifferNET.sln -restore -p:RestorePackagesConfig=true -p:Configuration=Release -p:LangVersion=7.3`. Результат находится в `AOSnifferNET/bin/Release/`.
+Чтобы собрать оригинальный сниффер, установите Visual Studio или Build Tools с MSBuild и .NET Framework 4.8 Developer Pack. В PowerShell из корня выполните `.\road-radar\build.bat`, затем `.\road-radar\start.bat`. Сборка восстанавливает NuGet-пакеты и кладёт exe в `AOSnifferNET/bin/Release/`. `start.bat` сам запускает этот exe и подключает его вывод к карте.
 
 ## Как устроена проверка
 
