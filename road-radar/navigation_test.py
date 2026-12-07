@@ -15,11 +15,17 @@ PROBE_HOLD = .35
 PROBE_SETTLE = .30
 PROBE_SETTLE_LIMIT = 2.5
 STATIONARY_TOLERANCE = .10
+REPLAN_INTERVAL = .75
+RECOVERY_TIMEOUT = 10
 PROBE_DISTANCE = .6
 LOG_PATH = Path(__file__).with_name("navigation-test.log")
 
 
 class TestStopped(Exception):
+    pass
+
+
+class RouteDeviation(Exception):
     pass
 
 
@@ -71,31 +77,31 @@ class RouteFollower:
     def __init__(self, route):
         self.points = [route["approaches"][0][0], *route["points"], route["approaches"][1][-1]]
         self.index = 1
-        self.best = math.inf
-        self.last_progress = None
 
-    def waypoint(self, position, now):
+    @property
+    def approaching_exit(self):
+        return self.index == len(self.points) - 1
+
+    def remaining(self, position):
+        tail = self.points[self.index:]
+        return math.dist(position, tail[0]) + sum(math.dist(a, b) for a, b in zip(tail, tail[1:]))
+
+    def waypoint(self, position):
         while self.index < len(self.points):
             previous, target = self.points[self.index - 1:self.index + 1]
             distance = math.dist(position, target)
             if self.index == 1 and len(self.points) > 3:
-                road_end = self.points[2]
-                projected = project_on_edge(position, target, road_end)
-                if math.dist(projected, target) > 1 and math.dist(position, projected) <= ROAD_TOLERANCE:
-                    distance = 0
+                distance = math.dist(position, project_on_edge(position, target, self.points[2]))
+                if distance <= ROAD_TOLERANCE:
+                    self.index += 1
+                    continue
             if distance > ARRIVAL_RADIUS:
                 distance_to_segment = math.dist(position, project_on_edge(position, previous, target))
                 on_road = 1 < self.index < len(self.points) - 1
                 if on_road and distance_to_segment > ROAD_TOLERANCE:
-                    raise TestStopped("Персонаж отошёл от маршрута больше чем на 5 ед.")
-                if distance + .3 < self.best:
-                    self.best = distance
-                    self.last_progress = now
-                elif now - self.last_progress > 3:
-                    raise TestStopped("Нет продвижения к следующей точке. Возможно, на пути препятствие.")
+                    raise RouteDeviation(f"Отклонение от дороги {distance_to_segment:.1f} ед.")
                 return target
             self.index += 1
-            self.best = math.inf
         return None
 
 
@@ -285,36 +291,78 @@ class NavigationTest:
         wrong_steps = 0
         still_steps = 0
         correction = 0.
+        hold = self.hold
+        next_plan = time.monotonic() + REPLAN_INTERVAL
+        plan_position = state["pos"]
+        best_remaining = math.inf
+        last_progress = time.monotonic()
+        recover = None
         while time.monotonic() < deadline:
             state = self.telemetry(selection, movement)
-            self.log.info("route check: position=%s index=%s", state["pos"], follower.index)
-            target = follower.waypoint(state["pos"], time.monotonic())
+            position = state["pos"]
+            now = time.monotonic()
+            self.log.info("route check: position=%s index=%s", position, follower.index)
+            try:
+                target = follower.waypoint(position)
+            except RouteDeviation as error:
+                recover = recover or str(error)
+            if recover or (not follower.approaching_exit and now >= next_plan
+                           and math.dist(position, plan_position) >= 1 and target is not None):
+                if recover:
+                    movement.release()
+                    if hold:
+                        hold = False
+                        correction = 0.
+                    self.report(f"{recover} Перестраиваем путь. Дальше — отдельные клики ПКМ.")
+                # Once the final off-road approach has started, replanning from
+                # the road would send the character backwards to its exit anchor.
+                if not follower.approaching_exit:
+                    route = self.catalog.route_from_position(zone, position, destination)
+                    follower = RouteFollower(route)
+                    with self.lock:
+                        if selection == self.selection:
+                            self.route = route
+                    self.log.info("route replanned: reason=%s position=%s join=%s",
+                                  recover or "position update", position, route["points"][0])
+                next_plan = now + REPLAN_INTERVAL
+                plan_position = position
+                recover = None
+                target = follower.waypoint(position)
             if target is None:
                 movement.release()
                 self.report("Достигли координат выхода.")
                 return
+            remaining = follower.remaining(position)
+            if remaining + .5 < best_remaining:
+                best_remaining, last_progress = remaining, now
+            elif now - last_progress >= RECOVERY_TIMEOUT:
+                raise TestStopped("Маршрут перестраивается, но продвижения к выходу нет 10 с.")
             if target != previous_target:
                 self.report(f"Точка {follower.index}/{len(follower.points)-1}: "
                             f"({target[0]:.1f}, {target[1]:.1f}). F1 — стоп.")
                 previous_target = target
                 wrong_steps = 0
             before, after = self.pulse(
-                selection, movement, cursor_direction(axes, center, state["pos"], target, correction),
-                distance=min(1.5, math.dist(state["pos"], target) - .5),
-                settle=0 if self.hold else .12, latest=2,
-                label=f"route point {follower.index}", hold=self.hold)
+                selection, movement, cursor_direction(axes, center, position, target, correction),
+                distance=min(1.5, math.dist(position, target) - .5),
+                settle=0 if hold else .12, latest=2,
+                label=f"route point {follower.index}", hold=hold)
             direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
             correction = correct_heading(correction, before, after, target)
             self.log.info("route progress: target=%s remaining_before=%.3f remaining_after=%.3f "
                           "dot=%.3f heading_correction_deg=%+.1f", target, math.dist(before, target),
                           math.dist(after, target), direction, math.degrees(correction))
             still_steps = still_steps + 1 if math.dist(before, after) < .10 else 0
-            if still_steps >= 3:
+            if still_steps >= 2 and hold:
+                recover = "Курсор сдвигается, но движение при удержании не подтверждено."
+                still_steps = 0
+            elif still_steps >= 3:
                 raise TestStopped("Три команды ПКМ подряд без заметного смещения. Проверьте препятствие или захват Move.")
             if direction < 0 and math.dist(before, after) >= .5 and math.dist(after, target) > ARRIVAL_RADIUS:
                 wrong_steps += 1
                 if wrong_steps >= 2:
-                    raise TestStopped("Два нажатия подряд увели от точки маршрута. ПКМ отпущена.")
+                    recover = "Две команды подряд увели от точки маршрута."
+                    wrong_steps = 0
             else:
                 wrong_steps = 0
         raise TestStopped("Истекло отведённое время движения.")
