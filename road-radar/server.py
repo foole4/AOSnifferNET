@@ -299,9 +299,13 @@ def main():
             address = f"http://127.0.0.1:{server.server_port}"
             print(f"Albion Road Radar: {address}", flush=True)
             overlay_mode = args.overlay
-            if navigation_test is not None and not args.demo:
-                overlay_mode = "manual" if navigation_test.manual or navigation_test.combined else "test"
+            if navigation_test is not None:
+                if navigation_test.combined and sys.platform == "win32":
+                    overlay_mode = "combined"
+                elif not args.demo:
+                    overlay_mode = "manual" if navigation_test.manual else "test"
             if overlay_mode:
+                print(f"[overlay] Launching {overlay_mode} window", flush=True)
                 overlay = subprocess.Popen([sys.executable, str(HERE / "overlay.py"), overlay_mode, address])
             if navigation_test is not None and not args.demo:
                 import ctypes

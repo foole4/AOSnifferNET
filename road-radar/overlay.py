@@ -146,9 +146,19 @@ def make_click_through(window, enabled=True):
 class Overlay:
     def __init__(self, mode, address):
         self.calibrating = mode == "calibrate"
-        self.testing = mode in ("test", "manual")
-        self.manual = mode == "manual"
-        self.settings = DEFAULT.copy() if mode == "test" else load_profile(PROFILE, required=mode == "route")
+        self.testing = mode in ("test", "manual", "combined")
+        self.combined = mode == "combined"
+        self.manual = mode in ("manual", "combined")
+        if mode == "test":
+            self.settings = DEFAULT.copy()
+        elif self.combined:
+            try:
+                self.settings = load_profile(PROFILE)
+            except (OSError, ValueError, AttributeError, TypeError, OverflowError) as error:
+                print(f"[overlay] Saved profile could not be loaded: {error}. Using defaults.", flush=True)
+                self.settings = DEFAULT.copy()
+        else:
+            self.settings = load_profile(PROFILE, required=mode == "route")
         self.messages = Queue(maxsize=1)
         self.stopped = threading.Event()
         self.toggle_requested = threading.Event()
@@ -170,8 +180,9 @@ class Overlay:
             self.display.attributes("-topmost", True, "-alpha", self.settings["opacity"])
             self.create_controls()
         else:
-            self.display.attributes("-transparentcolor", TRANSPARENT)
+            self.display.attributes("-topmost", True, "-transparentcolor", TRANSPARENT)
         self.set_visible(True)
+        print(f"[overlay] Ready: {mode}, {self.width}x{self.height}. F8 toggles visibility.", flush=True)
         threading.Thread(target=poll_state,
                          args=(address, self.messages, self.stopped, self.calibrating or self.testing),
                          daemon=True).start()
@@ -380,10 +391,19 @@ class Overlay:
     def draw_test(self):
         test = self.state.get("navigation_test", {})
         zone = " · ".join(filter(None, (self.state.get("zone_name"), self.state.get("zone"))))
-        self.canvas.create_text(self.width // 2, 26, fill="white",
-                                text=" · ".join(filter(None, (zone, test.get("status", "Ожидаем тест"),
-                                                              "F8 скрыть/показать"))))
         projection = test.get("projection")
+        if self.combined:
+            status = test.get("status") if zone else self.state.get("status")
+            subtitle = " / ".join(filter(None, (status, "Проекция приблизительная" if not projection else None)))
+            self.canvas.create_rectangle(16, 16, 586, 80, outline="#718d90", fill="#16252c")
+            self.canvas.create_text(28, 29, anchor="w", fill="#e6fbff",
+                                    text=(zone or "Albion Road Radar") + "  ·  F8 скрыть/показать")
+            self.canvas.create_text(28, 55, anchor="w", fill="#d0e3e8", width=546,
+                                    text=subtitle or "Подключение к снифферу…")
+        else:
+            self.canvas.create_text(self.width // 2, 26, fill="white",
+                                    text=" · ".join(filter(None, (zone, test.get("status", "Ожидаем тест"),
+                                                                  "F8 скрыть/показать"))))
         if not projection and self.manual:
             projection = {"profile": self.settings, "origin": (self.width / 2, self.height / 2)}
         player = self.state.get("pos")
@@ -409,13 +429,47 @@ class Overlay:
             self.dot(origin, "#56ebff", 7)
         if test.get("cursor"):
             self.dot(test["cursor"], "#ff70e0", 6)
+        if self.combined and self.state.get("map"):
+            self.draw_zone_overview(self.state["map"], player, test.get("route"))
 
-    def draw_objects(self, transform, radius=5):
+    def draw_zone_overview(self, zone_map, player, route):
+        if zone_map.get("error"):
+            return
+        nodes = zone_map["nodes"]
+        extent = [*zone_map["bounds"], *nodes, *(exit["pos"] for exit in zone_map["exits"])]
+        if not extent:
+            return
+        x_values, y_values = zip(*extent)
+        left, right = min(x_values), max(x_values)
+        bottom, top = min(y_values), max(y_values)
+        width, height = min(300, self.width // 3), min(240, self.height // 3)
+        scale = min((width - 24) / max(1, right - left), (height - 30) / max(1, top - bottom))
+        x0, y0 = self.width - width - 16, 16
+        self.canvas.create_rectangle(x0, y0, x0 + width, y0 + height, outline="#718d90", fill="#16252c")
+        self.canvas.create_text(x0 + 12, y0 + 13, anchor="w", fill="white", text="Дороги зоны")
+
+        def fit(point):
+            return (x0 + width / 2 + (point[0] - (left + right) / 2) * scale,
+                    y0 + (height + 16) / 2 + ((bottom + top) / 2 - point[1]) * scale)
+
+        for a, b in zone_map["edges"] + zone_map["joins"]:
+            self.canvas.create_line(*fit(nodes[a]), *fit(nodes[b]), fill="#ffcf78", width=1)
+        for exit in zone_map["exits"]:
+            self.dot(fit(exit["pos"]), "#fff3bf", 3)
+        for a, b in self.state.get("walked", ()):
+            self.canvas.create_line(*fit(a), *fit(b), fill="#4bdccd", width=2)
+        if route:
+            self.draw_route(route, fit, width=2)
+        self.draw_objects(fit, radius=3, labels=False)
+        if player:
+            self.dot(fit(player), "#56ebff", 4)
+
+    def draw_objects(self, transform, radius=5, labels=True):
         for item in self.state.get("objects", ()):
             kind = item["kind"]
             point = transform(item["pos"])
             self.dot(point, OBJECT_COLORS.get(kind, "#ffffff"), radius)
-            if kind in OBJECT_SYMBOLS and 0 <= point[0] < self.width and 0 <= point[1] < self.height:
+            if labels and kind in OBJECT_SYMBOLS and 0 <= point[0] < self.width and 0 <= point[1] < self.height:
                 self.canvas.create_text(*point, fill="#14211d", text=OBJECT_SYMBOLS[kind],
                                         font=("Segoe UI", 9, "bold"))
 
@@ -476,7 +530,7 @@ class Overlay:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("calibrate", "route", "test", "manual"))
+    parser.add_argument("mode", choices=("calibrate", "route", "test", "manual", "combined"))
     parser.add_argument("address")
     args = parser.parse_args()
     if sys.platform != "win32":
