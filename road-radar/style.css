@@ -35,3 +35,5 @@ hr { border: 0; border-top: 1px solid #40554a; margin: 20px 0 }
 #world-map:active { cursor: grabbing }
 #world-goal { width: 100% }
 #world-options { width: 100%; min-height: 10rem }
+
+.check-setting { display: flex; align-items: center; gap: .55rem }

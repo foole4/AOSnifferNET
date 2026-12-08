@@ -76,16 +76,17 @@ def poll_state(address, messages, stopped, include_roads=False):
             state = {"status": "Нет связи с радаром"}
         zone = state.get("zone")
         if include_roads and zone:
-            if zone != map_zone:
+            revision = (zone, state.get("navigation_test", {}).get("map_revision"))
+            if revision != map_zone:
                 zone_map = None
                 try:
                     query = urlencode({"zone": zone})
                     with urlopen(address + "/api/map?" + query, timeout=1) as response:
                         zone_map = json.load(response)
-                    map_zone = zone
+                    map_zone = revision
                 except HTTPError as error:
                     if error.code == 422:
-                        map_zone = zone
+                        map_zone = revision
                         zone_map = {"error": f"Дороги зоны {zone} недоступны"}
                 except (OSError, ValueError):
                     pass
@@ -440,7 +441,11 @@ class Overlay:
 
             def transform(point):
                 if profile:
-                    return project(point, player, origin, profile)
+                    x, y = project(point, player, (0, 0), profile)
+                    angle = projection.get("view_angle", 0.)
+                    scale = projection.get("view_scale", 1.)
+                    return (origin[0] + scale * (x * math.cos(angle) - y * math.sin(angle)),
+                            origin[1] + scale * (x * math.sin(angle) + y * math.cos(angle)))
                 displacement = tuple(b - a for a, b in zip(player, point))
                 return tuple(pixel + value for pixel, value in zip(origin, projection_vector(projection, displacement)))
 

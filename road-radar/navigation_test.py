@@ -211,6 +211,8 @@ class NavigationTest:
         self.world_goal = ""
         self.world_running = False
         self.window_center = None
+        self.calibration_enabled = profiles.get("__continuous__") is not False if profiles else True
+        self.exit_pending = False
         self.route_key = "F2" if combined else "F1"
         self.manual_pending = False
         if combined:
@@ -223,6 +225,8 @@ class NavigationTest:
         self.manual_button = False
         self.manual_target = None
         self.manual_zone = None
+        self.manual_requested = False
+        self.next_manual_claim = 0.
         self.manual_center = None
         self.manual_samples = deque(maxlen=12)
         self.log = logging.Logger("road-radar.navigation")
@@ -336,6 +340,24 @@ class NavigationTest:
         exits = {entry["id"]: entry for entry in self.catalog.load(selection[0])["exits"]}
         self.recordings.toggle(selection, state["pos"], exits)
 
+    def mark_exit(self, movement):
+        movement.claim_game()
+        state = self.capture.snapshot()
+        if not state["zone"] or state["pos"] is None or time.time() - (state["updated"] or 0) > 10:
+            raise TestStopped("Ожидаем свежую позицию. Сделайте шаг у выхода и нажмите F5.")
+        entry = self.catalog.mark_exit(state["zone"], state["pos"])
+        with self.capture.lock:
+            if self.capture.state["zone"] == state["zone"]:
+                self.capture.state["marked_exit"] = entry
+        self.report("Выход отмечен. Пройдите через него, чтобы запомнить соседнюю зону.")
+
+    def set_calibration_enabled(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("Некорректная настройка калибровки.")
+        if self.profiles:
+            self.profiles.put("__continuous__", enabled)
+        self.calibration_enabled = enabled
+
     def snapshot(self, zone):
         if self.recordings is not None:
             return self.recorded_snapshot(zone)
@@ -369,6 +391,9 @@ class NavigationTest:
                                 if player["zone"] == zone and player["pos"] is not None else None)
         return {"recorded": True, "route": route, "recording": recording, "record_status": record_status,
                 "roads_revision": self.recordings.revision,
+                "calibration_enabled": self.calibration_enabled,
+                "map_revision": (self.catalog.custom_exits.revision if getattr(self.catalog, "custom_exits", None) else 0,
+                                 self.atlas.transitions.revision if self.atlas else 0),
                 "status": status, "key": "F2", "goal": goal, "playing": bool(goal and playing),
                 "source": selection[1] if selection else "", "destination": selection[2] if selection else "",
                 "width": selection[3] if selection else None, "projection": projection, "cursor": cursor}
@@ -385,6 +410,8 @@ class NavigationTest:
         key = movement.hotkey_pressed()
         if self.combined and key == 1:
             self.manual_pending = True
+        if self.recordings is not None and key == 5:
+            self.exit_pending = True
         if self.stopped.is_set() or key:
             raise TestStopped("Остановлено.")
         movement.require_focus()
@@ -404,12 +431,21 @@ class NavigationTest:
     def refine_view(self, state, cursor):
         projection = self.projection
         target = state.get("target")
-        if not projection or "axes" not in projection or projection["zone"] != state["zone"] or not target:
+        if (not self.calibration_enabled or not projection or projection["zone"] != state["zone"]
+                or not target or not projection.get("origin")):
             return
         displacement = tuple(t - p for p, t in zip(state["pos"], target))
-        dx, dy = invert_axes(projection["axes"], displacement)
-        expected_x, expected_y = dx * projection["radius"], dy * projection["radius"]
-        actual_x, actual_y = (b - a for a, b in zip(projection["origin"], cursor))
+        origin = projection["origin"]
+        if "profile" in projection:
+            settings = projection["profile"]
+            axes, _ = profile_controls(settings)
+            origin = origin[0] + settings["x"], origin[1] + settings["y"]
+            radius = CURSOR_RADIUS
+        else:
+            axes, radius = projection["axes"], projection["radius"]
+        dx, dy = invert_axes(axes, displacement)
+        expected_x, expected_y = dx * radius, dy * radius
+        actual_x, actual_y = (b - a for a, b in zip(origin, cursor))
         predicted = math.hypot(expected_x, expected_y)
         actual = math.hypot(actual_x, actual_y)
         if not (20 <= predicted <= 260 and 20 <= actual <= 260):
@@ -436,10 +472,10 @@ class NavigationTest:
                                "view_scale": .8 * projection.get("view_scale", 1.) + .2 * new_scale,
                                "view_angle": .8 * projection.get("view_angle", 0.) + .2 * new_angle}
         self.last_view_fit = now
-        if self.profiles and "offset" in self.projection:
+        if self.profiles:
             try:
-                self.profiles.put(state["zone"], {key: self.projection[key] for key in
-                                  ("axes", "offset", "radius", "view_scale", "view_angle")})
+                self.profiles.put(state["zone"], {key: value for key, value in self.projection.items()
+                                                 if key not in ("zone", "origin")})
             except OSError as error:
                 self.log.warning("Could not save refined profile: %s", error)
         self.log.info("overlay refinement: scale=%.3f angle_deg=%.2f samples=%s",
@@ -451,6 +487,11 @@ class NavigationTest:
         if not state["zone"] or state["pos"] is None:
             raise TestStopped("Войдите в зону, затем нажмите F1 для калибровки.")
         movement.claim_game()
+        self.prepare_manual_zone(state, movement)
+        self.manual_requested = True
+        self.report("Кликайте ПКМ в разные стороны. Нужно не менее 5 точек.")
+
+    def prepare_manual_zone(self, state, movement):
         self.manual_center = movement.client_center()
         self.window_center = self.manual_center
         self.manual_zone = state["zone"]
@@ -458,13 +499,25 @@ class NavigationTest:
         self.manual_click = None
         self.manual_target = state.get("target")
         self.manual_button = False
-        self.report("Кликайте ПКМ в разные стороны. Нужно не менее 5 точек.")
 
     def observe_manual(self, movement):
         state = self.capture.snapshot()
         if self.manual_zone and self.manual_zone != state["zone"]:
             self.manual_zone = None
-            self.report("Зона изменилась. F1 — начать ручную калибровку.")
+            self.manual_requested = False
+        if not self.calibration_enabled and not self.manual_requested:
+            self.manual_click = None
+            self.manual_button = False
+            return
+        if (not self.manual_requested and self.profiles and self.profiles.get(state["zone"])
+                and (self.manual_zone != state["zone"] or not movement.has_focus())
+                and time.monotonic() >= self.next_manual_claim):
+            self.next_manual_claim = time.monotonic() + .5
+            try:
+                movement.claim_game(require_released=False)
+                self.prepare_manual_zone(state, movement)
+            except TestStopped:
+                pass
         if not self.manual_zone or not movement.has_focus():
             self.manual_click = None
             self.manual_button = False
@@ -506,6 +559,7 @@ class NavigationTest:
             except OSError as error:
                 self.report(f"Калибровка применена, но профиль не записан: {error}")
                 return
+        self.manual_requested = False
         self.report(f"Ручная калибровка: {count} точек, ошибка {error:.0f} px. F1 — новый замер.")
 
     def pulse(self, selection, movement, offset, *, distance=PROBE_DISTANCE,
@@ -657,6 +711,9 @@ class NavigationTest:
 
     def area_controls(self, selection, movement, automatic):
         zone = selection[0]
+        if self.projection and self.projection["zone"] != zone:
+            self.view_samples.clear()
+            self.last_view_fit = 0.
         projection = self.area_projection(zone)
         if projection:
             with self.lock:
@@ -872,16 +929,20 @@ class NavigationTest:
         try:
             with WindowsMovement(combined=self.combined, recording=self.recordings is not None) as movement:
                 while not self.stopped.wait(.025):
-                    key = 1 if self.manual_pending else movement.hotkey_pressed()
+                    key = 1 if self.manual_pending else 5 if self.exit_pending else movement.hotkey_pressed()
                     self.manual_pending = False
+                    self.exit_pending = False
                     if key:
                         try:
-                            if key == 4 and self.recordings is not None:
+                            if key == 5 and self.recordings is not None:
+                                self.mark_exit(movement)
+                            elif key == 4 and self.recordings is not None:
                                 self.toggle_recording(movement)
                             elif self.manual or (self.combined and key == 1):
                                 self.start_manual_calibration(movement)
                             else:
                                 self.manual_zone = None
+                                self.manual_requested = False
                                 self.drive(movement)
                         except (OSError, ValueError, TestStopped) as error:
                             self.log.info("Movement stopped: %s: %s", type(error).__name__, error)

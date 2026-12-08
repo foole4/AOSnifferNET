@@ -144,7 +144,7 @@ class Capture:
                             self.recordings.on_join()
                         name = self.catalog.zone_names.get(zone) if self.catalog else None
                         self.state.update(zone=zone, zone_name=name, pos=pos,
-                                          target=None, updated=now, status="Join")
+                                          target=None, updated=now, status="Join", marked_exit=None)
                 else:
                     print("[radar] Join: missing zone", flush=True)
             elif event == "Move" and kind == "onRequest":
@@ -187,10 +187,11 @@ def handler_for(catalog, capture, navigation_test=None):
             playback_path = self.path == "/api/recorded/goal"
             world_path = self.path == "/api/world/goal"
             edit_path = self.path == "/api/recorded/edit"
-            if (not route_path and not playback_path and not world_path and not edit_path
+            settings_path = self.path == "/api/settings/calibration"
+            if (not route_path and not playback_path and not world_path and not edit_path and not settings_path
                     or self.path == "/api/test/route" and (navigation_test is None or navigation_test.manual)
                     or playback_path and (navigation_test is None or navigation_test.recordings is None)
-                    or (world_path or edit_path) and not capture.atlas):
+                    or (world_path or edit_path or settings_path) and not capture.atlas):
                 self.send_error(404)
                 return
             if self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}":
@@ -201,6 +202,11 @@ def handler_for(catalog, capture, navigation_test=None):
                 if not 0 < length <= 4096:
                     raise ValueError("Некорректный запрос маршрута")
                 selection = json.loads(self.rfile.read(length))
+                if settings_path:
+                    navigation_test.set_calibration_enabled(selection.get("enabled"))
+                    self.send_bytes(json.dumps({"enabled": navigation_test.calibration_enabled}).encode(),
+                                    "application/json")
+                    return
                 zone, destination = (selection.get(key) for key in ("zone", "to"))
                 if not all(isinstance(value, str) for value in (zone, destination)):
                     raise ValueError("Некорректный запрос маршрута")
@@ -328,7 +334,8 @@ def main():
         parser.error("Pass the path to AOSnifferNET.exe using --sniffer.")
     trails = Trails(None if args.demo or args.recorded else HERE / "walked-paths.sqlite3")
     recordings = RecordedRoutes(None if args.demo else HERE / "recorded-routes.json") if args.recorded else None
-    catalog = MapCatalog(args.data, trails)
+    custom_exits = LocalData(None if args.demo else HERE / "custom-exits.json") if recordings else None
+    catalog = MapCatalog(args.data, trails, custom_exits=custom_exits)
     atlas = WorldAtlas(catalog, recordings, LocalData(None if args.demo else HERE / "world-links.json")) if recordings else None
     profiles = LocalData(None if args.demo else HERE / "zone-profiles.json") if recordings else None
     capture = Capture(catalog, trails, recordings, atlas)
@@ -374,7 +381,7 @@ def main():
                 ctypes.windll.user32.SetProcessDPIAware()
                 driver = threading.Thread(target=navigation_test.run)
                 driver.start()
-                print("[test] F1 = calibration, F2 = playback, F4 = record/save." if args.recorded else
+                print("[test] F1 = calibration, F2 = playback, F4 = record/save, F5 = mark exit." if args.recorded else
                       "[test] F1 = manual calibration, F2 = route start/stop." if args.test_combined else
                       "[test] F1 in Albion Online to start or stop.", flush=True)
             if not args.no_browser:

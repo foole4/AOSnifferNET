@@ -9,6 +9,8 @@ let player = null;
 let walked = [];
 let savedRoads = [];
 let roadsVersion = "";
+let mapRevision = "";
+let settingsPending = false;
 let route = null;
 let routeVersion = 0;
 let routeUpdates = Promise.resolve();
@@ -282,6 +284,25 @@ from.addEventListener("change", selectRoute);
 to.addEventListener("change", selectRoute);
 byId("route-width").addEventListener("change", selectRoute);
 playback.addEventListener("change", selectPlayback);
+byId("continuous-calibration").addEventListener("change", async (event) => {
+  const checkbox = event.target;
+  settingsPending = true;
+  checkbox.disabled = true;
+  try {
+    const response = await fetch("/api/settings/calibration", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: checkbox.checked }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || response.statusText);
+    byId("settings-status").textContent = data.enabled ? "Подстройка включена." : "Подстройка выключена.";
+  } catch (error) {
+    byId("settings-status").textContent = error.message;
+  } finally {
+    settingsPending = false;
+    checkbox.disabled = false;
+  }
+});
 new ResizeObserver(draw).observe(canvas);
 
 async function poll() {
@@ -295,6 +316,7 @@ async function poll() {
       byId("playback-label").hidden = false;
       byId("playback-status").hidden = false;
       byId("saved-roads").hidden = false;
+      byId("controls-panel").hidden = false;
       byId("test-status").hidden = false;
       byId("route-instructions").textContent =
         "Для записи выберите «Откуда» и «Куда», затем нажмите F4. Для забега выберите отдельную цель и нажмите F2.";
@@ -312,29 +334,43 @@ async function poll() {
       ? player.map((coordinate) => coordinate.toFixed(1)).join(", ") +
         (state.updated ? ` · ${new Date(state.updated * 1000).toLocaleTimeString()}` : "")
       : "—";
-    if (state.zone && zone !== state.zone) {
-      zone = state.zone;
-      map = null;
-      savedRoads = [];
-      route = null;
-      byId("route-status").textContent = "";
-      for (const select of [from, to, playback]) select.replaceChildren(new Option("Выход", ""));
-      if (!testWalk && !recorded) selectRoute();
+    const changedZone = zone !== state.zone;
+    const currentRevision = JSON.stringify(test?.map_revision ?? []);
+    if (state.zone && (changedZone || !map || mapRevision !== currentRevision)) {
+      if (changedZone) {
+        zone = state.zone;
+        map = null;
+        savedRoads = [];
+        route = null;
+        byId("route-status").textContent = "";
+      }
       try {
+        const values = [from.value, to.value, playback.value];
+        const firstMap = !map;
         map = await api("/api/map", { zone });
+        mapRevision = currentRevision;
         byId("zone").textContent = `${zone} · ${map.name}`;
-        for (const select of [from, to, ...(recorded ? [playback] : [])]) {
+        const controls = [from, to, ...(recorded ? [playback] : [])];
+        controls.forEach((select, i) => {
+          select.replaceChildren(new Option("Выход", ""));
           map.exits.forEach((exit, index) => {
-            const label = exit.dungeon ? "Вход в подземелье" : "Выход";
+            const label = exit.custom ? "Своя отметка" : exit.dungeon ? "Вход в подземелье" : "Выход";
             select.add(new Option(`${label} ${index + 1}` + (exit.to_name ? " → " + exit.to_name : ""), exit.id));
           });
-        }
+          if (!changedZone) select.value = values[i];
+        });
         if (recorded) {
-          from.value = test.source;
-          to.value = test.destination;
-          if (test.width) byId("route-width").value = test.width;
+          if (firstMap) {
+            from.value = test.source;
+            to.value = test.destination;
+            if (test.width) byId("route-width").value = test.width;
+          }
+          const count = map.variant_count;
+          byId("map-source").textContent = (count > 1 ? `Вариантов карты: ${count}. Показаны общие выходы.` :
+            count === 0 ? "Карта зоны отсутствует в дампе. Можно добавить выходы через F5." :
+            "Карта зоны найдена в дампе.") + " Выходов: " + map.exits.length + ".";
         }
-        fit();
+        if (firstMap || changedZone) fit();
       } catch (error) {
         byId("zone").textContent = error.message;
       }
@@ -344,6 +380,7 @@ async function poll() {
       if (map && !recorded) to.value = test.destination;
       byId("test-status").textContent = test.status;
       if (recorded) {
+        if (!settingsPending) byId("continuous-calibration").checked = test.calibration_enabled;
         if (map) playback.value = test.goal;
         byId("record-status").textContent = test.record_status ||
           (!test.goal && test.route ? "Записанная дорога готова." : "");

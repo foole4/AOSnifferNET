@@ -15,3 +15,6 @@ __pycache__/
 /world-links.tmp
 /zone-profiles.json
 /zone-profiles.tmp
+
+/custom-exits.json
+/custom-exits.tmp

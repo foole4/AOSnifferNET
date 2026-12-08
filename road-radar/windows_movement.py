@@ -58,6 +58,10 @@ class WindowsMovement:
             self.user.UnregisterHotKey(None, 1)
             self.user.UnregisterHotKey(None, 2)
             raise OSError("Не удалось зарегистрировать F4. Убедитесь, что клавиша свободна.")
+        if self.recording and not self.user.RegisterHotKey(None, 5, 0x4000, 0x74):
+            for key in (1, 2, 4):
+                self.user.UnregisterHotKey(None, key)
+            raise OSError("Не удалось зарегистрировать F5. Убедитесь, что клавиша свободна.")
         return self
 
     def __exit__(self, *_):
@@ -69,6 +73,7 @@ class WindowsMovement:
                 self.user.UnregisterHotKey(None, 2)
             if self.recording:
                 self.user.UnregisterHotKey(None, 4)
+                self.user.UnregisterHotKey(None, 5)
 
     def hotkey_pressed(self):
         message = wintypes.MSG()
@@ -76,7 +81,7 @@ class WindowsMovement:
             return message.wParam
         return 0
 
-    def claim_game(self):
+    def claim_game(self, require_released=True):
         window = self.user.GetForegroundWindow()
         pid = wintypes.DWORD()
         self.user.GetWindowThreadProcessId(window, ctypes.byref(pid))
@@ -92,7 +97,7 @@ class WindowsMovement:
                 self.kernel.CloseHandle(process)
         if not match:
             raise TestStopped("Переключитесь в окно Albion Online и нажмите F1.")
-        if self.user.GetAsyncKeyState(2) & 0x8000:
+        if require_released and self.user.GetAsyncKeyState(2) & 0x8000:
             raise TestStopped("Отпустите ПКМ и нажмите F1 ещё раз.")
         self.window = window
 

@@ -1,6 +1,7 @@
 import heapq
 import json
 import math
+from uuid import uuid4
 from collections import defaultdict
 from functools import lru_cache
 from xml.etree import ElementTree as ET
@@ -22,10 +23,12 @@ def project_on_edge(point, a, b):
 
 
 class MapCatalog:
-    def __init__(self, root, trails=None):
+    def __init__(self, root, trails=None, custom_exits=None):
+        self.root = root
         self.clusters = defaultdict(list)
         self.templates = defaultdict(list)
         self.trails = trails
+        self.custom_exits = custom_exits
         try:
             records = json.loads((root / "formatted" / "world.json").read_text(encoding="utf-8-sig"))
             self.zone_names = {str(row["Index"]): row["UniqueName"] for row in records}
@@ -37,14 +40,43 @@ class MapCatalog:
         for path in sorted((root / "templates").rglob("*.template.xml")):
             self.templates[path.name.removesuffix(".template.xml")].append(path)
 
-    @lru_cache(maxsize=32)
     def load(self, zone):
         variants = self.clusters.get(zone, [])
         if not variants:
-            raise ValueError(f"Зона {zone} отсутствует в дампе")
-        if len(variants) > 1:
-            raise ValueError(f"Для зоны {zone} несколько вариантов карты")
-        path = variants[0]
+            variants = sorted(path for path in (self.root / "cluster").glob("*.cluster.xml")
+                              if path.name.split("_", 1)[0] == zone)
+        maps = []
+        for path in variants:
+            try:
+                maps.append(self.load_variant(zone, path, path.stat().st_mtime_ns))
+            except (OSError, ValueError, ET.ParseError):
+                continue
+        if len(maps) == 1:
+            result = maps[0]
+        else:
+            shared = list(maps[0]["exits"]) if maps else []
+            for variant in maps[1:]:
+                shared = [exit for exit in shared if any(
+                    exit["id"] == other["id"] and math.dist(exit["pos"], other["pos"]) <= .5
+                    for other in variant["exits"])]
+            result = {"zone": zone, "name": self.zone_names.get(zone, zone), "nodes": [], "edges": [],
+                      "joins": [], "exits": [{k: v for k, v in entry.items() if k != "approach"}
+                                             for entry in shared],
+                      "bounds": maps[0]["bounds"] if maps else []}
+        custom = self.custom_exits.get(zone) if self.custom_exits else None
+        return {**result, "variant_count": len(maps), "exits": [*result["exits"], *(custom or [])]}
+
+    def mark_exit(self, zone, position):
+        exits = self.load(zone)["exits"]
+        for entry in exits:
+            if math.dist(entry["pos"], position) <= 5:
+                return entry
+        entry = {"id": "custom-" + uuid4().hex[:12], "pos": position, "dungeon": False, "custom": True}
+        self.custom_exits.put(zone, [*(self.custom_exits.get(zone) or []), entry])
+        return entry
+
+    @lru_cache(maxsize=64)
+    def load_variant(self, zone, path, mtime):
         cluster = ET.parse(path).getroot()
         nodes, edges, exits, ends = [], set(), [], []
         bounds = [pair(cluster.get(key)) for key in ("minimapBoundsMin", "minimapBoundsMax")

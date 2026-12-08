@@ -53,10 +53,14 @@ class WorldAtlas:
 
     def observe_join(self, previous, zone, position, now):
         source = previous.get("zone")
-        if (not source or source == zone or previous.get("status") != "Move" or previous.get("pos") is None
+        if (not source or source == zone or previous.get("status") not in ("Move", "Join")
+                or previous.get("status") == "Join" and not previous.get("marked_exit")
+                or previous.get("pos") is None
                 or not previous.get("updated") or now - previous["updated"] > 12):
             return
-        exit_id = self.nearby_exit(source, previous["pos"])
+        marked = previous.get("marked_exit")
+        exit_id = (marked["id"] if marked and math.dist(marked["pos"], previous["pos"]) <= 18
+                   else self.nearby_exit(source, previous["pos"]))
         if exit_id:
             self.transitions.put(json.dumps([source, exit_id]), {
                 "zone": source, "exit": exit_id, "to_zone": zone,
