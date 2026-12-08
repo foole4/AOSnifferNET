@@ -1,4 +1,5 @@
 import heapq
+import json
 import math
 from collections import defaultdict
 from functools import lru_cache
@@ -21,9 +22,15 @@ def project_on_edge(point, a, b):
 
 
 class MapCatalog:
-    def __init__(self, root):
+    def __init__(self, root, trails=None):
         self.clusters = defaultdict(list)
         self.templates = defaultdict(list)
+        self.trails = trails
+        try:
+            records = json.loads((root / "formatted" / "world.json").read_text(encoding="utf-8-sig"))
+            self.zone_names = {str(row["Index"]): row["UniqueName"] for row in records}
+        except (OSError, ValueError, TypeError, KeyError):
+            self.zone_names = {}
         for path in sorted((root / "cluster").glob("*.cluster.xml")):
             name = path.name.removesuffix(".cluster.xml")
             self.clusters[name.split("_", 1)[0]].append(path)
@@ -116,7 +123,7 @@ class MapCatalog:
             limit = 120 if entry["dungeon"] else 85
             if math.dist(point, anchor) <= limit:
                 entry["approach"] = {"point": anchor, "edge": edge}
-        return {"zone": zone, "name": path.name.removesuffix(".cluster.xml"), "nodes": nodes,
+        return {"zone": zone, "name": self.zone_names.get(zone, path.name.removesuffix(".cluster.xml")), "nodes": nodes,
                 "edges": sorted(edges), "joins": sorted(joins), "exits": exits, "bounds": bounds}
 
     def route(self, zone, source, destination):
@@ -131,6 +138,8 @@ class MapCatalog:
         exit = next((entry for entry in data["exits"] if entry["id"] == destination), None)
         if exit is None or "approach" not in exit:
             raise ValueError("Выберите выход, у которого есть подход от дороги")
+        if self.trails:
+            data = self.with_walked_paths(data, self.trails.for_zone(zone))
         nodes = data["nodes"]
         neighbors = defaultdict(list)
         for a, b in data["edges"] + data["joins"]:
@@ -147,6 +156,30 @@ class MapCatalog:
                       for a, b in data["edges"] if a in reachable)
         anchor, edge = min(candidates, key=lambda item: (math.dist(position, item[0]), item[1]))
         return self._route(data, {"pos": position, "approach": {"point": anchor, "edge": edge}}, exit)
+
+    def with_walked_paths(self, data, walked):
+        if not walked:
+            return data
+        nodes = list(data["nodes"])
+        edges = list(data["edges"])
+        visited = {}
+        for before, after in walked:
+            for point in (tuple(before), tuple(after)):
+                if point not in visited:
+                    visited[point] = len(nodes)
+                    nodes.append(point)
+            a, b = visited[tuple(before)], visited[tuple(after)]
+            if a != b:
+                edges.append((a, b))
+        joins = list(data["joins"])
+        for point, index in visited.items():
+            candidates = ((project_on_edge(point, nodes[a], nodes[b]), a, b) for a, b in data["edges"])
+            anchor, a, b = min(candidates, key=lambda row: math.dist(point, row[0]))
+            if math.dist(point, anchor) <= 1.5:
+                anchor_index = len(nodes)
+                nodes.append(anchor)
+                joins.extend(((index, anchor_index), (anchor_index, a), (anchor_index, b)))
+        return {**data, "nodes": nodes, "edges": edges, "joins": joins}
 
     def _route(self, data, source, destination):
         nodes = list(data["nodes"])

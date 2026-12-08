@@ -5,6 +5,7 @@ const [from, to] = [byId("from"), byId("to")];
 let map = null;
 let zone = null;
 let player = null;
+let walked = [];
 let route = null;
 let routeVersion = 0;
 let routeUpdates = Promise.resolve();
@@ -60,6 +61,7 @@ function draw() {
   if (!map) return;
   for (const [a, b] of map.edges) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2);
   for (const [a, b] of map.joins) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2, [2, 2]);
+  for (const segment of walked) line(segment, "#4bdccd", 4);
   for (const exit of map.exits) {
     if (exit.approach) line([exit.pos, exit.approach.point], "#ffd796", 1.5, [4, 4]);
   }
@@ -187,9 +189,10 @@ async function poll() {
       byId("from-label").hidden = true;
       byId("test-status").hidden = false;
       byId("route-instructions").textContent =
-        "Выберите один выход. В игре нажмите F1 для запуска или остановки.";
+        `Выберите один выход. В игре нажмите ${test.key || "F1"} для запуска или остановки.`;
     }
     player = state.pos;
+    walked = state.walked || [];
     byId("capture").textContent = state.status;
     byId("position").textContent = player
       ? player.map((coordinate) => coordinate.toFixed(1)).join(", ") +

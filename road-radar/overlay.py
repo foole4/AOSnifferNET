@@ -18,6 +18,13 @@ from navigation_test import projection_vector
 
 PROFILE = Path(__file__).with_name("overlay-settings.json")
 TRANSPARENT = "#ff00ff"
+OBJECT_COLORS = {
+    "mob": "#ff825f", "resource": "#9fff62", "fish": "#51befa",
+    "bobber": "#78d7ff", "building": "#eeb78a", "loot": "#fcd257",
+    "mount": "#d8bc7c", "portal": "#eee1ff", "player": "#e28bff", "track": "#fbaf62",
+}
+OBJECT_SYMBOLS = {"fish": "Р", "bobber": "П", "building": "С", "loot": "Л",
+                  "mount": "М", "portal": "В", "player": "И", "track": "Т"}
 DEFAULT = {"x": 0, "y": 0, "sx": 12, "sy": 8, "angle_x": 0, "angle_y": 0, "angle_z": 0,
            "shear": 0, "flip_x": False, "flip_y": False, "opacity": 0.60}
 
@@ -372,8 +379,10 @@ class Overlay:
 
     def draw_test(self):
         test = self.state.get("navigation_test", {})
+        zone = " · ".join(filter(None, (self.state.get("zone_name"), self.state.get("zone"))))
         self.canvas.create_text(self.width // 2, 26, fill="white",
-                                text=test.get("status", "Ожидаем тест") + "  ·  F8 скрыть/показать")
+                                text=" · ".join(filter(None, (zone, test.get("status", "Ожидаем тест"),
+                                                              "F8 скрыть/показать"))))
         projection = test.get("projection")
         if not projection and self.manual:
             projection = {"profile": self.settings, "origin": (self.width / 2, self.height / 2)}
@@ -392,6 +401,8 @@ class Overlay:
 
             if self.state.get("map"):
                 self.draw_roads(self.state["map"], transform)
+            for a, b in self.state.get("walked", ()):
+                self.canvas.create_line(*transform(a), *transform(b), fill="#4bdccd", width=4)
             if test.get("route"):
                 self.draw_route(test["route"], transform)
             self.draw_objects(transform, radius=9)
@@ -401,8 +412,12 @@ class Overlay:
 
     def draw_objects(self, transform, radius=5):
         for item in self.state.get("objects", ()):
-            color = "#ff825f" if item["kind"] == "mob" else "#9fff62"
-            self.dot(transform(item["pos"]), color, radius)
+            kind = item["kind"]
+            point = transform(item["pos"])
+            self.dot(point, OBJECT_COLORS.get(kind, "#ffffff"), radius)
+            if kind in OBJECT_SYMBOLS and 0 <= point[0] < self.width and 0 <= point[1] < self.height:
+                self.canvas.create_text(*point, fill="#14211d", text=OBJECT_SYMBOLS[kind],
+                                        font=("Segoe UI", 9, "bold"))
 
     def draw_roads(self, zone_map, transform):
         if "error" in zone_map:

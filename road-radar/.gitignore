@@ -5,3 +5,5 @@ __pycache__/
 /overlay-settings.tmp
 
 /navigation-test.log*
+
+/walked-paths.sqlite3*

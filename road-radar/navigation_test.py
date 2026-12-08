@@ -117,7 +117,7 @@ class RouteFollower:
 
 
 class NavigationTest:
-    def __init__(self, catalog, capture, hold=False, manual=False):
+    def __init__(self, catalog, capture, hold=False, manual=False, combined=False):
         self.catalog = catalog
         self.capture = capture
         self.lock = threading.Lock()
@@ -128,6 +128,11 @@ class NavigationTest:
         self.route = None
         self.hold = hold
         self.manual = manual
+        self.combined = combined
+        self.route_key = "F2" if combined else "F1"
+        self.manual_pending = False
+        if combined:
+            self.status = "F1 — ручная калибровка. F2 — движение к выбранному выходу."
         self.projection = None
         self.cursor = None
         self.view_samples = deque(maxlen=12)
@@ -157,15 +162,18 @@ class NavigationTest:
         with self.lock:
             self.selection = (zone, destination) if destination else None
             self.route = route
-            self.status = "Цель выбрана. Вернитесь в игру и нажмите F1." if route else "Выберите один выход."
+            self.status = (f"Цель выбрана. Вернитесь в игру и нажмите {self.route_key}."
+                           if route else "Выберите один выход.")
         return route
 
     def snapshot(self, zone):
         with self.lock:
-            if not self.manual and (not self.selection or self.selection[0] != zone):
+            if not self.manual and not self.combined and (not self.selection or self.selection[0] != zone):
                 return {"route": None, "status": self.status, "destination": ""}
-            return {"route": self.route, "status": self.status,
-                    "destination": self.selection[1] if self.selection else "",
+            current_goal = self.selection and self.selection[0] == zone
+            return {"route": self.route if current_goal else None, "status": self.status,
+                    "key": self.route_key,
+                    "destination": self.selection[1] if current_goal else "",
                     "projection": self.projection if self.projection and self.projection["zone"] == zone else None,
                     "cursor": self.cursor}
 
@@ -178,12 +186,15 @@ class NavigationTest:
         self.log.info("%s", message)
 
     def telemetry(self, selection, movement, latest=2):
-        if self.stopped.is_set() or movement.hotkey_pressed():
+        key = movement.hotkey_pressed()
+        if self.combined and key == 1:
+            self.manual_pending = True
+        if self.stopped.is_set() or key:
             raise TestStopped("Остановлено.")
         movement.require_focus()
         with self.lock:
             if selection != self.selection:
-                raise TestStopped("Выбран другой выход. Нажмите F1 для нового запуска.")
+                raise TestStopped(f"Выбран другой выход. Нажмите {self.route_key} для нового запуска.")
         state = self.capture.snapshot()
         if state["zone"] != selection[0]:
             raise TestStopped("Зона сменилась. Выберите выход на новой карте.")
@@ -361,7 +372,8 @@ class NavigationTest:
                 return end
         self.log.info("%s position did not settle: pos=%s settle_limit=%.1f",
                       label, end["pos"], PROBE_SETTLE_LIMIT)
-        raise TestStopped("Калибровка: координаты не стабилизировались за 2,5 с. Дождитесь остановки и нажмите F1.")
+        raise TestStopped("Калибровка: координаты не стабилизировались за 2,5 с. "
+                          f"Дождитесь остановки и нажмите {self.route_key}.")
 
     def probe_axis(self, selection, movement, offset, axis):
         displacements = []
@@ -383,7 +395,7 @@ class NavigationTest:
             self.cursor = None
         self.view_samples.clear()
         self.last_view_fit = 0.
-        self.log.info("F1 start: selection=%s", selection)
+        self.log.info("%s start: selection=%s", self.route_key, selection)
         if not selection:
             raise TestStopped("Сначала выберите выход в браузере.")
         movement.claim_game()
@@ -415,7 +427,7 @@ class NavigationTest:
         follower = RouteFollower(route)
         self.log.info("route after probes: waypoints=%s", follower.points)
         mode = "удержание ПКМ" if self.hold else "клики ПКМ"
-        self.report(f"Калибровка завершена. Движение к выходу: {mode}. F1 — стоп.", route)
+        self.report(f"Калибровка завершена. Движение к выходу: {mode}. {self.route_key} — стоп.", route)
         deadline = time.monotonic() + 240
         previous_target = None
         wrong_steps = 0
@@ -469,7 +481,7 @@ class NavigationTest:
                 raise TestStopped("Маршрут перестраивается, но продвижения к выходу нет 10 с.")
             if target != previous_target:
                 self.report(f"Точка {follower.index}/{len(follower.points)-1}: "
-                            f"({target[0]:.1f}, {target[1]:.1f}). F1 — стоп.")
+                            f"({target[0]:.1f}, {target[1]:.1f}). {self.route_key} — стоп.")
                 previous_target = target
                 wrong_steps = 0
             before, after = self.pulse(
@@ -510,20 +522,23 @@ class NavigationTest:
         self.log.setLevel(logging.INFO)
         self.report(f"Журнал теста: {LOG_PATH}")
         try:
-            with WindowsMovement() as movement:
+            with WindowsMovement(combined=self.combined) as movement:
                 while not self.stopped.wait(.025):
-                    if movement.hotkey_pressed():
+                    key = 1 if self.manual_pending else movement.hotkey_pressed()
+                    self.manual_pending = False
+                    if key:
                         try:
-                            if self.manual:
+                            if self.manual or (self.combined and key == 1):
                                 self.start_manual_calibration(movement)
                             else:
+                                self.manual_zone = None
                                 self.drive(movement)
                         except (OSError, ValueError, TestStopped) as error:
-                            self.log.info("F1 run stopped: %s: %s", type(error).__name__, error)
+                            self.log.info("Movement stopped: %s: %s", type(error).__name__, error)
                             self.report(str(error))
                         finally:
                             movement.release()
-                    elif self.manual:
+                    elif self.manual or self.combined:
                         self.observe_manual(movement)
         except OSError as error:
             self.report(str(error))

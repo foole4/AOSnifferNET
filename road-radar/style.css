@@ -24,3 +24,5 @@ hr { border: 0; border-top: 1px solid #40554a; margin: 20px 0 }
 @media (max-width: 720px) { body { padding: 12px } main { grid-template-columns: 1fr } .map { height: 55vh } }
 
 [hidden] { display: none }
+
+.legend span:nth-child(4) { color: #4bdccd }

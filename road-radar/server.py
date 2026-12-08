@@ -14,11 +14,18 @@ from urllib.parse import parse_qs, urlsplit
 
 from maps import MapCatalog
 from navigation_test import NavigationTest
+from trails import Trails
 
 HERE = Path(__file__).resolve().parent
 LINE = re.compile(r"^\[(onResponse|onRequest|onEvent)\]\[\d+\]\s+(\w+):\s+(\{.*\})$")
 SPAWNS = {"NewMob": "mob", "NewHarvestableObject": "resource",
-          "NewSimpleHarvestableObjectList": "resource"}
+          "NewSimpleHarvestableObjectList": "resource", "NewBuilding": "building",
+          "NewFishingZoneObject": "fish", "NewFloatObject": "bobber", "NewLoot": "loot",
+          "NewMountObject": "mount", "NewRandomDungeonExit": "portal", "NewExit": "portal",
+          "NewCharacter": "player", "NewHuntTrack": "track", "NewIslandAccessPoint": "portal"}
+OBJECT_FIELDS = {"NewBuilding": ("packetID", "pos"), "NewFishingZoneObject": ("objectID", "zonePos"),
+                 "NewFloatObject": ("bobberID", "bobberPos"), "NewLoot": ("lootId", "pos"),
+                 "NewHuntTrack": ("0", "1"), "NewIslandAccessPoint": ("0", "2")}
 
 
 def valid_point(pos):
@@ -27,12 +34,14 @@ def valid_point(pos):
 
 
 class Capture:
-    def __init__(self):
+    def __init__(self, catalog=None, trails=None):
         self.lock = threading.Lock()
         self.state = {"zone": None, "pos": None, "updated": None, "status": "Ожидаем Join"}
         self.objects = {}
         self.route = None
         self.moves = deque(maxlen=64)
+        self.catalog = catalog
+        self.trails = trails or Trails()
 
     def update(self, **values):
         with self.lock:
@@ -44,8 +53,9 @@ class Capture:
 
     def overlay_snapshot(self):
         with self.lock:
-            return {**self.state, "objects": list(self.objects.values()), "route": self.route,
-                    "moves": list(self.moves)}
+            return {**self.state, "objects": [item for item in self.objects.values() if item["pos"] is not None],
+                    "route": self.route,
+                    "moves": list(self.moves), "walked": self.trails.for_zone(self.state["zone"])}
 
     def publish_route(self, zone, route):
         with self.lock:
@@ -60,10 +70,28 @@ class Capture:
             if event == "Leave":
                 self.objects.pop(data.get("entityId"), None)
                 return
+            if event == "Move":
+                identity = data.get("ID")
+                pos = [data.get("posX"), data.get("posY")]
+                if type(identity) is int and identity in self.objects and valid_point(pos):
+                    self.objects[identity] = {**self.objects[identity], "pos": pos}
+                return
             entries = data.get("harvestableObjectList", []) if event.endswith("List") else [data]
+            if not isinstance(entries, list):
+                return
             for entry in entries:
-                if isinstance(entry, dict) and type(entry.get("id")) is int and valid_point(entry.get("pos")):
-                    self.objects[entry["id"]] = {"kind": SPAWNS[event], "pos": entry["pos"]}
+                if not isinstance(entry, dict):
+                    continue
+                id_field, pos_field = OBJECT_FIELDS.get(event, ("id", "pos"))
+                identity, pos = entry.get(id_field), entry.get(pos_field)
+                if not valid_point(pos):
+                    continue
+                if event == "NewExit":
+                    identity = (event, *pos)
+                if type(identity) not in (int, tuple):
+                    continue
+                self.objects[identity] = {"kind": SPAWNS[event],
+                                          "pos": None if event == "NewCharacter" and pos == [0, 0] else pos}
 
     def accept(self, line):
         line = line.strip()
@@ -84,7 +112,7 @@ class Capture:
         try:
             data = json.loads(payload)
             if kind == "onEvent":
-                if event in SPAWNS or event == "Leave":
+                if event in SPAWNS or event in ("Leave", "Move"):
                     self.accept_object(event, data)
                 return
             if event not in ("Join", "Move"):
@@ -101,7 +129,10 @@ class Capture:
                             self.route = None
                         self.objects.clear()
                         self.moves.clear()
-                        self.state.update(zone=zone, pos=pos, target=None, updated=time.time(), status="Join")
+                        self.trails.reset()
+                        name = self.catalog.zone_names.get(zone) if self.catalog else None
+                        self.state.update(zone=zone, zone_name=name, pos=pos,
+                                          target=None, updated=time.time(), status="Join")
                 else:
                     print("[radar] Join: missing zone", flush=True)
             elif event == "Move" and kind == "onRequest":
@@ -113,6 +144,7 @@ class Capture:
                                           updated=now, status="Move")
                         self.moves.append({"time": now, "pos": pos,
                                            "target": target if valid_point(target) else None})
+                        self.trails.observe(self.state["zone"], pos, time.monotonic())
                 else:
                     self.update(status="Сниффер получает Move · ожидаем Join для определения зоны")
         except (ValueError, TypeError, AttributeError, OverflowError):
@@ -170,6 +202,7 @@ def handler_for(catalog, capture, navigation_test=None):
             try:
                 if url.path == "/api/state":
                     response = capture.snapshot()
+                    response["walked"] = capture.trails.for_zone(response["zone"])
                     if navigation_test is not None and not navigation_test.manual:
                         response["navigation_test"] = navigation_test.snapshot(response["zone"])
                 elif url.path == "/api/overlay":
@@ -222,9 +255,11 @@ def main():
     test_mode = parser.add_mutually_exclusive_group()
     test_mode.add_argument("--test-walk", action="store_true")
     test_mode.add_argument("--test-manual", action="store_true")
+    test_mode.add_argument("--test-combined", action="store_true")
     parser.add_argument("--test-hold", action="store_true")
     args = parser.parse_args()
-    if (args.test_walk or args.test_manual) and not args.demo and sys.platform != "win32":
+    movement_test = args.test_walk or args.test_manual or args.test_combined
+    if movement_test and not args.demo and sys.platform != "win32":
         parser.error("The movement test requires Windows.")
     if args.overlay and sys.platform != "win32":
         parser.error("The desktop overlay requires Windows.")
@@ -234,10 +269,11 @@ def main():
         parser.error("Map dump is missing cluster/ or templates/.")
     if not args.demo and (not args.sniffer or not args.sniffer.is_file()):
         parser.error("Pass the path to AOSnifferNET.exe using --sniffer.")
-    catalog = MapCatalog(args.data)
-    capture = Capture()
-    navigation_test = (NavigationTest(catalog, capture, hold=args.test_hold, manual=args.test_manual)
-                       if args.test_walk or args.test_manual else None)
+    trails = Trails(None if args.demo else HERE / "walked-paths.sqlite3")
+    catalog = MapCatalog(args.data, trails)
+    capture = Capture(catalog, trails)
+    navigation_test = (NavigationTest(catalog, capture, hold=args.test_hold, manual=args.test_manual,
+                                      combined=args.test_combined) if movement_test else None)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture, navigation_test)) as server:
         child = None
         overlay = None
@@ -264,7 +300,7 @@ def main():
             print(f"Albion Road Radar: {address}", flush=True)
             overlay_mode = args.overlay
             if navigation_test is not None and not args.demo:
-                overlay_mode = "manual" if navigation_test.manual else "test"
+                overlay_mode = "manual" if navigation_test.manual or navigation_test.combined else "test"
             if overlay_mode:
                 overlay = subprocess.Popen([sys.executable, str(HERE / "overlay.py"), overlay_mode, address])
             if navigation_test is not None and not args.demo:
@@ -272,7 +308,8 @@ def main():
                 ctypes.windll.user32.SetProcessDPIAware()
                 driver = threading.Thread(target=navigation_test.run)
                 driver.start()
-                print("[test] F1 in Albion Online to start or stop.", flush=True)
+                print("[test] F1 = manual calibration, F2 = route start/stop." if args.test_combined else
+                      "[test] F1 in Albion Online to start or stop.", flush=True)
             if not args.no_browser:
                 webbrowser.open(address)
             server.serve_forever()
@@ -288,6 +325,7 @@ def main():
             if child is not None and child.poll() is None:
                 child.terminate()
                 child.wait()
+            trails.close()
 
 
 if __name__ == "__main__":

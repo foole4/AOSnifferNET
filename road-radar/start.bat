@@ -27,6 +27,7 @@ set "TEST_ARGS="
 if defined ROAD_RADAR_TEST set "TEST_ARGS=--test-walk"
 if defined ROAD_RADAR_TEST_HOLD set "TEST_ARGS=--test-walk --test-hold"
 if defined ROAD_RADAR_TEST_MANUAL set "TEST_ARGS=--test-manual --no-browser"
+if defined ROAD_RADAR_COMBINED set "TEST_ARGS=--test-combined"
 set "OVERLAY_ARGS="
 if defined ROAD_RADAR_OVERLAY set "OVERLAY_ARGS=--overlay %ROAD_RADAR_OVERLAY%"
 if "%~1"=="--demo" (

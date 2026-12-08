@@ -29,7 +29,7 @@ class Input(ctypes.Structure):
 
 
 class WindowsMovement:
-    def __init__(self):
+    def __init__(self, combined=False):
         self.user = ctypes.windll.user32
         self.kernel = ctypes.windll.kernel32
         self.user.GetForegroundWindow.restype = wintypes.HWND
@@ -45,10 +45,14 @@ class WindowsMovement:
         self.held = False
         self.window = None
         self.cursor = None
+        self.combined = combined
 
     def __enter__(self):
         if not self.user.RegisterHotKey(None, 1, 0x4000, 0x70):
             raise OSError("Не удалось зарегистрировать F1. Убедитесь, что клавиша свободна.")
+        if self.combined and not self.user.RegisterHotKey(None, 2, 0x4000, 0x71):
+            self.user.UnregisterHotKey(None, 1)
+            raise OSError("Не удалось зарегистрировать F2. Убедитесь, что клавиша свободна.")
         return self
 
     def __exit__(self, *_):
@@ -56,10 +60,14 @@ class WindowsMovement:
             self.release()
         finally:
             self.user.UnregisterHotKey(None, 1)
+            if self.combined:
+                self.user.UnregisterHotKey(None, 2)
 
     def hotkey_pressed(self):
         message = wintypes.MSG()
-        return bool(self.user.PeekMessageW(ctypes.byref(message), None, 0x0312, 0x0312, 1))
+        if self.user.PeekMessageW(ctypes.byref(message), None, 0x0312, 0x0312, 1):
+            return message.wParam
+        return 0
 
     def claim_game(self):
         window = self.user.GetForegroundWindow()
