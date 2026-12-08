@@ -101,21 +101,30 @@ def poll_state(address, messages, stopped, include_roads=False):
         stopped.wait(0.10)
 
 
-def listen_for_hotkey(stopped, toggle):
+def listen_for_hotkeys(stopped, toggle_overlay, toggle_route):
     user32 = ctypes.windll.user32
-    hotkey_id, wm_hotkey, vk_f8 = 1, 0x0312, 0x77
-    if not user32.RegisterHotKey(None, hotkey_id, 0x4000, vk_f8):  # MOD_NOREPEAT
-        print("[overlay] F8 is already in use. Use the calibration panel to toggle visibility.",
-              file=sys.stderr, flush=True)
-        return
+    wm_hotkey = 0x0312
+    registered = {}
     try:
+        for hotkey_id, name, key, event in (
+            (1, "F8", 0x77, toggle_overlay), (2, "F3", 0x72, toggle_route),
+        ):
+            if user32.RegisterHotKey(None, hotkey_id, 0x4000, key):  # MOD_NOREPEAT
+                registered[hotkey_id] = event
+            else:
+                print(f"[overlay] Could not register {name}.", file=sys.stderr, flush=True)
+        if not registered:
+            return
         message = wintypes.MSG()
         while not stopped.is_set():
             if user32.PeekMessageW(ctypes.byref(message), None, wm_hotkey, wm_hotkey, 1):
-                toggle.set()
+                event = registered.get(message.wParam)
+                if event is not None:
+                    event.set()
             stopped.wait(0.025)
     finally:
-        user32.UnregisterHotKey(None, hotkey_id)
+        for hotkey_id in registered:
+            user32.UnregisterHotKey(None, hotkey_id)
 
 
 def make_click_through(window, enabled=True):
@@ -162,6 +171,8 @@ class Overlay:
         self.messages = Queue(maxsize=1)
         self.stopped = threading.Event()
         self.toggle_requested = threading.Event()
+        self.toggle_route_requested = threading.Event()
+        self.show_route = True
         self.state = {}
         self.automatic = None
         self.panel = tk.Tk()
@@ -186,8 +197,9 @@ class Overlay:
         threading.Thread(target=poll_state,
                          args=(address, self.messages, self.stopped, self.calibrating or self.testing),
                          daemon=True).start()
-        self.hotkey = threading.Thread(target=listen_for_hotkey,
-                                       args=(self.stopped, self.toggle_requested), daemon=True)
+        self.hotkey = threading.Thread(target=listen_for_hotkeys,
+                                       args=(self.stopped, self.toggle_requested, self.toggle_route_requested),
+                                       daemon=True)
         self.hotkey.start()
 
     def set_visible(self, visible):
@@ -344,6 +356,9 @@ class Overlay:
         if self.toggle_requested.is_set():
             self.toggle_requested.clear()
             self.toggle_visibility()
+        if self.toggle_route_requested.is_set():
+            self.toggle_route_requested.clear()
+            self.show_route = not self.show_route
         try:
             self.state = self.messages.get_nowait()
         except Empty:
@@ -377,7 +392,7 @@ class Overlay:
                 self.draw_roads(self.state["map"], lambda point: project(point, player, origin, self.settings))
             self.draw_objects(lambda point: project(point, player, origin, self.settings))
             route = self.state.get("route")
-            if route and not self.calibrating:
+            if route and self.show_route and not self.calibrating:
                 self.draw_route(route, lambda point: project(point, player, origin, self.settings))
                 self.draw_overview(route, player)
         if self.calibrating or player:
@@ -390,6 +405,8 @@ class Overlay:
 
     def draw_test(self):
         test = self.state.get("navigation_test", {})
+        route = test.get("route") if self.show_route else None
+        route_toggle = "F3 скрыть маршрут" if self.show_route else "F3 показать маршрут"
         zone = " · ".join(filter(None, (self.state.get("zone_name"), self.state.get("zone"))))
         projection = test.get("projection")
         if self.combined:
@@ -397,13 +414,13 @@ class Overlay:
             subtitle = " / ".join(filter(None, (status, "Проекция приблизительная" if not projection else None)))
             self.canvas.create_rectangle(16, 16, 586, 80, outline="#718d90", fill="#16252c")
             self.canvas.create_text(28, 29, anchor="w", fill="#e6fbff",
-                                    text=(zone or "Albion Road Radar") + "  ·  F8 скрыть/показать")
+                                    text=(zone or "Albion Road Radar") + f"  ·  {route_toggle}  ·  F8 слой")
             self.canvas.create_text(28, 55, anchor="w", fill="#d0e3e8", width=546,
                                     text=subtitle or "Подключение к снифферу…")
         else:
             self.canvas.create_text(self.width // 2, 26, fill="white",
                                     text=" · ".join(filter(None, (zone, test.get("status", "Ожидаем тест"),
-                                                                  "F8 скрыть/показать"))))
+                                                              route_toggle, "F8 слой"))))
         if not projection and self.manual:
             projection = {"profile": self.settings, "origin": (self.width / 2, self.height / 2)}
         player = self.state.get("pos")
@@ -423,14 +440,14 @@ class Overlay:
                 self.draw_roads(self.state["map"], transform)
             for a, b in self.state.get("walked", ()):
                 self.canvas.create_line(*transform(a), *transform(b), fill="#4bdccd", width=4)
-            if test.get("route"):
-                self.draw_route(test["route"], transform)
+            if route:
+                self.draw_route(route, transform)
             self.draw_objects(transform, radius=9)
             self.dot(origin, "#56ebff", 7)
         if test.get("cursor"):
             self.dot(test["cursor"], "#ff70e0", 6)
         if self.combined and self.state.get("map"):
-            self.draw_zone_overview(self.state["map"], player, test.get("route"))
+            self.draw_zone_overview(self.state["map"], player, route)
 
     def draw_zone_overview(self, zone_map, player, route):
         if zone_map.get("error"):
