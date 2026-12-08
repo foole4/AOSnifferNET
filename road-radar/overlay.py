@@ -353,20 +353,26 @@ class Overlay:
             self.feedback.set("Профиль сохранён. Закройте радар и запустите start2.bat.")
 
     def refresh(self):
+        redraw = not self.testing or not getattr(self, "painted", False)
         if self.toggle_requested.is_set():
             self.toggle_requested.clear()
             self.toggle_visibility()
+            redraw = True
         if self.toggle_route_requested.is_set():
             self.toggle_route_requested.clear()
             self.show_route = not self.show_route
+            redraw = True
         try:
-            self.state = self.messages.get_nowait()
+            state = self.messages.get_nowait()
+            redraw = redraw or state != self.state
+            self.state = state
         except Empty:
             pass
         if self.automatic:
             self.advance_auto()
-        if self.visible:
+        if self.visible and redraw:
             self.draw()
+            self.painted = True
         self.panel.after(50, self.refresh)
 
     def draw(self):
@@ -410,7 +416,7 @@ class Overlay:
         zone = " · ".join(filter(None, (self.state.get("zone_name"), self.state.get("zone"))))
         projection = test.get("projection")
         if self.combined:
-            status = test.get("status") if zone else self.state.get("status")
+            status = (test.get("record_status") if test.get("recording") else test.get("status")) if zone else self.state.get("status")
             subtitle = " / ".join(filter(None, (status, "Проекция приблизительная" if not projection else None)))
             self.canvas.create_rectangle(16, 16, 586, 80, outline="#718d90", fill="#16252c")
             self.canvas.create_text(28, 29, anchor="w", fill="#e6fbff",
@@ -476,7 +482,7 @@ class Overlay:
         for a, b in self.state.get("walked", ()):
             self.canvas.create_line(*fit(a), *fit(b), fill="#4bdccd", width=2)
         if route:
-            self.draw_route(route, fit, width=2)
+            self.draw_route(route, fit, width=2, pixels_per_unit=scale)
         self.draw_objects(fit, radius=3, labels=False)
         if player:
             self.dot(fit(player), "#56ebff", 4)
@@ -511,8 +517,30 @@ class Overlay:
             self.canvas.create_oval(x-radius, y-radius, x+radius, y+radius,
                                     fill=color, outline="#14211d", width=2)
 
-    def draw_route(self, route, transform, width=4):
-        for points, dash in [(route["points"], ()), *((segment, (6, 5)) for segment in route["approaches"])]:
+    def draw_route(self, route, transform, width=4, pixels_per_unit=None):
+        if "width" in route:
+            radius = route["width"] / 2
+            points = route["points"]
+            if pixels_per_unit is not None and len(points) > 1:
+                self.canvas.create_line(*(coord for p in points for coord in transform(p)),
+                                        fill="#80ff9f", stipple="gray25",
+                                        width=max(1, route["width"] * pixels_per_unit),
+                                        capstyle="round", joinstyle="round")
+            for a, b in zip(points, points[1:]) if pixels_per_unit is None else ():
+                dx, dy = b[0] - a[0], b[1] - a[1]
+                length = math.hypot(dx, dy)
+                if not length:
+                    continue
+                x, y = -dy * radius / length, dx * radius / length
+                corners = ((a[0]+x, a[1]+y), (b[0]+x, b[1]+y),
+                           (b[0]-x, b[1]-y), (a[0]-x, a[1]-y))
+                screen = [transform(p) for p in corners]
+                xs, ys = zip(*screen)
+                if max(xs) >= 0 and min(xs) <= self.width and max(ys) >= 0 and min(ys) <= self.height:
+                    self.canvas.create_polygon(*(coord for p in screen for coord in p),
+                                               fill="#80ff9f", stipple="gray25")
+            width = 2
+        for points, dash in [(route["points"], ()), *((segment, (6, 5)) for segment in route.get("approaches", ()))]:
             coordinates = [axis for point in points for axis in transform(point)]
             if len(coordinates) >= 4:
                 self.canvas.create_line(*coordinates, fill="#80ff9f", width=width, dash=dash)

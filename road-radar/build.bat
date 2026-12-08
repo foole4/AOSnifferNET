@@ -23,7 +23,7 @@ if not exist "%SNIFFER%" (
     exit /b 1
 )
 echo Built "%SNIFFER%"
-echo Run road-radar\start.bat to launch the sniffer and read its output.
+echo Run road-radar\start_recorded.bat to launch the sniffer and read its output.
 exit /b 0
 
 :missing

@@ -10,6 +10,7 @@ let route = null;
 let routeVersion = 0;
 let routeUpdates = Promise.resolve();
 let testWalk = false;
+let recorded = false;
 let pendingSelection = false;
 let scale = 1;
 let offset = [0, 0];
@@ -66,8 +67,17 @@ function draw() {
     if (exit.approach) line([exit.pos, exit.approach.point], "#ffd796", 1.5, [4, 4]);
   }
   if (route) {
-    line(route.points, "#7ded9b", 4);
-    for (const approach of route.approaches) line(approach, testWalk ? "#56ebff" : "#7ded9b", 2, [4, 4]);
+    if (recorded) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      line(route.points, "#7ded9b55", Math.max(1, route.width * scale));
+      line(route.points, "#7ded9b", 2);
+      ctx.lineCap = "butt";
+      ctx.lineJoin = "miter";
+    } else {
+      line(route.points, "#7ded9b", 4);
+      for (const approach of route.approaches) line(approach, testWalk ? "#56ebff" : "#7ded9b", 2, [4, 4]);
+    }
   }
   map.exits.forEach((exit, index) => {
     const [x, y] = project(exit.pos);
@@ -113,10 +123,10 @@ async function selectRoute() {
   draw();
   if (!zone) return;
   pendingSelection = true;
-  const selection = { zone, from: from.value, to: to.value };
+  const selection = { zone, from: from.value, to: to.value, width: Number(byId("route-width").value) };
   const update = routeUpdates.then(async () => {
     if (request !== routeVersion) return null;
-    const response = await fetch(testWalk ? "/api/test/route" : "/api/overlay/route", {
+    const response = await fetch(testWalk || recorded ? "/api/test/route" : "/api/overlay/route", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(selection),
@@ -131,7 +141,7 @@ async function selectRoute() {
     if (!result) return;
     if (request !== routeVersion) return;
     route = result;
-    byId("route-status").textContent =
+    byId("route-status").textContent = recorded ? `Записанный путь: ${route.distance} ед.` :
       `По дорогам: ${route.distance} ед. Пунктир у выходов — подходы без проверки проходимости.`;
     draw();
   } catch (error) {
@@ -166,7 +176,7 @@ canvas.addEventListener("pointerup", (event) => {
       const [x, y] = project(exit.pos);
       return Math.hypot(x - point[0], y - point[1]) < 13;
     });
-    if (hit) {
+    if (hit && !to.disabled) {
       if (testWalk) { to.value = hit.id; }
       else if (!from.value || to.value) { from.value = hit.id; to.value = ""; }
       else { to.value = hit.id; }
@@ -178,13 +188,21 @@ canvas.addEventListener("pointerup", (event) => {
 byId("fit").addEventListener("click", fit);
 from.addEventListener("change", selectRoute);
 to.addEventListener("change", selectRoute);
+byId("route-width").addEventListener("change", selectRoute);
 new ResizeObserver(draw).observe(canvas);
 
 async function poll() {
   try {
     const state = await api("/api/state");
     const test = state.navigation_test;
-    if (test && !testWalk) {
+    if (test?.recorded && !recorded) {
+      recorded = true;
+      byId("width-label").hidden = false;
+      byId("record-status").hidden = false;
+      byId("test-status").hidden = false;
+      byId("route-instructions").textContent =
+        "Выберите два выхода. F4 — запись и сохранение. F2 — воспроизведение.";
+    } else if (test && !testWalk && !recorded) {
       testWalk = true;
       byId("from-label").hidden = true;
       byId("test-status").hidden = false;
@@ -192,7 +210,7 @@ async function poll() {
         `Выберите один выход. В игре нажмите ${test.key || "F1"} для запуска или остановки.`;
     }
     player = state.pos;
-    walked = state.walked || [];
+    walked = recorded ? [] : state.walked || [];
     byId("capture").textContent = state.status;
     byId("position").textContent = player
       ? player.map((coordinate) => coordinate.toFixed(1)).join(", ") +
@@ -204,7 +222,7 @@ async function poll() {
       route = null;
       byId("route-status").textContent = "";
       for (const select of [from, to]) select.replaceChildren(new Option("Выход", ""));
-      if (!testWalk) selectRoute();
+      if (!testWalk && !recorded) selectRoute();
       try {
         map = await api("/api/map", { zone });
         byId("zone").textContent = `${zone} · ${map.name}`;
@@ -214,6 +232,11 @@ async function poll() {
             select.add(new Option(`${label} ${index + 1}`, exit.id));
           });
         }
+        if (recorded) {
+          from.value = test.source;
+          to.value = test.destination;
+          if (test.width) byId("route-width").value = test.width;
+        }
         fit();
       } catch (error) {
         byId("zone").textContent = error.message;
@@ -221,8 +244,13 @@ async function poll() {
     }
     if (test && !pendingSelection) {
       route = test.route;
-      if (map) to.value = test.destination;
+      if (map && !recorded) to.value = test.destination;
       byId("test-status").textContent = test.status;
+      if (recorded) {
+        byId("record-status").textContent = test.record_status ||
+          (test.route ? "Записанный путь готов." : "Для этой пары выходов пока нет записи.");
+        for (const control of [from, to, byId("route-width")]) control.disabled = test.recording;
+      }
     }
     draw();
   } catch {

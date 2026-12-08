@@ -29,7 +29,7 @@ class Input(ctypes.Structure):
 
 
 class WindowsMovement:
-    def __init__(self, combined=False):
+    def __init__(self, combined=False, recording=False):
         self.user = ctypes.windll.user32
         self.kernel = ctypes.windll.kernel32
         self.user.GetForegroundWindow.restype = wintypes.HWND
@@ -46,6 +46,7 @@ class WindowsMovement:
         self.window = None
         self.cursor = None
         self.combined = combined
+        self.recording = recording
 
     def __enter__(self):
         if not self.user.RegisterHotKey(None, 1, 0x4000, 0x70):
@@ -53,6 +54,10 @@ class WindowsMovement:
         if self.combined and not self.user.RegisterHotKey(None, 2, 0x4000, 0x71):
             self.user.UnregisterHotKey(None, 1)
             raise OSError("Не удалось зарегистрировать F2. Убедитесь, что клавиша свободна.")
+        if self.recording and not self.user.RegisterHotKey(None, 4, 0x4000, 0x73):
+            self.user.UnregisterHotKey(None, 1)
+            self.user.UnregisterHotKey(None, 2)
+            raise OSError("Не удалось зарегистрировать F4. Убедитесь, что клавиша свободна.")
         return self
 
     def __exit__(self, *_):
@@ -62,6 +67,8 @@ class WindowsMovement:
             self.user.UnregisterHotKey(None, 1)
             if self.combined:
                 self.user.UnregisterHotKey(None, 2)
+            if self.recording:
+                self.user.UnregisterHotKey(None, 4)
 
     def hotkey_pressed(self):
         message = wintypes.MSG()

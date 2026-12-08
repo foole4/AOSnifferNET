@@ -7,3 +7,6 @@ __pycache__/
 /navigation-test.log*
 
 /walked-paths.sqlite3*
+
+/recorded-routes.json
+/recorded-routes.tmp

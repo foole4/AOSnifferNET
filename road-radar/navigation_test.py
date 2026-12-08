@@ -116,8 +116,35 @@ class RouteFollower:
         return None
 
 
+class RecordedFollower(RouteFollower):
+    def __init__(self, route):
+        self.points = route["points"]
+        self.half_width = route["width"] / 2
+        self.index = 0
+
+    def waypoint(self, position):
+        while self.index < len(self.points):
+            target = self.points[self.index]
+            distance = math.dist(position, target)
+            if self.index == 0:
+                if distance > self.half_width:
+                    raise TestStopped("Встаньте в коридор у начала записанного маршрута.")
+                self.index += 1
+                continue
+            previous = self.points[self.index - 1]
+            nearest = project_on_edge(position, previous, target)
+            ahead = sum((p - t) * (t - a) for p, t, a in zip(position, target, previous))
+            if math.dist(position, nearest) > self.half_width:
+                raise TestStopped("Персонаж вышел за пределы записанного коридора. Вернитесь к старту.")
+            if distance <= min(.8, self.half_width / 2) or (ahead >= 0 and self.index < len(self.points) - 1):
+                self.index += 1
+                continue
+            return target
+        return None
+
+
 class NavigationTest:
-    def __init__(self, catalog, capture, hold=False, manual=False, combined=False):
+    def __init__(self, catalog, capture, hold=False, manual=False, combined=False, recordings=None):
         self.catalog = catalog
         self.capture = capture
         self.lock = threading.Lock()
@@ -129,6 +156,7 @@ class NavigationTest:
         self.hold = hold
         self.manual = manual
         self.combined = combined
+        self.recordings = recordings
         self.route_key = "F2" if combined else "F1"
         self.manual_pending = False
         if combined:
@@ -166,8 +194,45 @@ class NavigationTest:
                            if route else "Выберите один выход.")
         return route
 
+    def select_recorded(self, zone, source, destination, width):
+        if zone != self.capture.snapshot()["zone"]:
+            raise ValueError("Зона изменилась, выберите выходы заново.")
+        if type(width) not in (int, float) or not 2 <= width <= 30:
+            raise ValueError("Ширина коридора от 2 до 30 игровых единиц.")
+        selection = None
+        if source and destination and source != destination:
+            exits = {entry["id"] for entry in self.catalog.load(zone)["exits"]}
+            if source not in exits or destination not in exits:
+                raise ValueError("Выберите два выхода текущей зоны.")
+            selection = (zone, source, destination, width)
+            self.recordings.select(selection)
+        elif self.recordings.snapshot(None)[1]:
+            raise ValueError("Сначала завершите запись клавишей F4.")
+        with self.lock:
+            self.selection = selection
+        return self.recordings.snapshot(selection)[0]
+
+    def toggle_recording(self, movement):
+        movement.claim_game()
+        with self.lock:
+            selection = self.selection
+        state = self.capture.snapshot()
+        if not selection or state["zone"] != selection[0] or state["pos"] is None:
+            raise ValueError("Выберите пару выходов текущей зоны.")
+        exits = {entry["id"]: entry for entry in self.catalog.load(selection[0])["exits"]}
+        self.recordings.toggle(selection, state["pos"], exits)
+
     def snapshot(self, zone):
         with self.lock:
+            if self.recordings is not None:
+                selection = self.selection if self.selection and self.selection[0] == zone else None
+                route, recording, status = self.recordings.snapshot(selection)
+                return {"recorded": True, "route": route, "recording": recording,
+                        "record_status": status, "status": self.status, "key": "F2",
+                        "source": selection[1] if selection else "", "destination": selection[2] if selection else "",
+                        "width": selection[3] if selection else None,
+                        "projection": self.projection if self.projection and self.projection["zone"] == zone else None,
+                        "cursor": self.cursor}
             if not self.manual and not self.combined and (not self.selection or self.selection[0] != zone):
                 return {"route": None, "status": self.status, "destination": ""}
             current_goal = self.selection and self.selection[0] == zone
@@ -207,7 +272,7 @@ class NavigationTest:
     def refine_view(self, state, cursor):
         projection = self.projection
         target = state.get("target")
-        if not projection or projection["zone"] != state["zone"] or not target:
+        if not projection or "axes" not in projection or projection["zone"] != state["zone"] or not target:
             return
         displacement = tuple(t - p for p, t in zip(state["pos"], target))
         dx, dy = invert_axes(projection["axes"], displacement)
@@ -391,7 +456,9 @@ class NavigationTest:
             raise TestStopped("Управление персонажем доступно в start_test.bat.")
         with self.lock:
             selection = self.selection
-            self.projection = None
+            saved_projection = self.projection
+            if self.recordings is None:
+                self.projection = None
             self.cursor = None
         self.view_samples.clear()
         self.last_view_fit = 0.
@@ -400,7 +467,31 @@ class NavigationTest:
             raise TestStopped("Сначала выберите выход в браузере.")
         movement.claim_game()
         state = self.telemetry(selection, movement, latest=10)
-        zone, destination = selection
+        zone = selection[0]
+        if self.recordings is not None:
+            route, recording, _ = self.recordings.snapshot(selection)
+            if recording or not route:
+                raise TestStopped("Сначала запишите этот маршрут и сохраните его через F4.")
+            if math.dist(state["pos"], route["points"][0]) > route["width"] / 2:
+                raise TestStopped("Встаньте в коридор у начала записанного маршрута.")
+            profile = saved_projection.get("profile") if saved_projection and saved_projection["zone"] == zone else None
+            if not profile:
+                raise TestStopped("Сначала нажмите F1 и завершите калибровку по ручным кликам.")
+            sx = -profile["sx"] if profile["flip_x"] else profile["sx"]
+            sy = -profile["sy"] if profile["flip_y"] else profile["sy"]
+            angle = math.radians(profile["angle_z"])
+            sine, cosine = math.sin(angle), math.cos(angle)
+            direct = ((sx*cosine + profile["shear"]*sine, -sy*sine),
+                      (-sx*sine + profile["shear"]*cosine, -sy*cosine), -sx*sy)
+            right = invert_axes(direct, (CURSOR_RADIUS, 0))
+            down = invert_axes(direct, (0, CURSOR_RADIUS))
+            axes = right, down, right[0]*down[1] - right[1]*down[0]
+            center = profile["x"] / CURSOR_RADIUS, profile["y"] / CURSOR_RADIUS
+            with self.lock:
+                self.projection = saved_projection
+            self.follow_route(selection, movement, state, route, axes, center)
+            return
+        destination = selection[1]
         route = self.catalog.route_from_position(zone, state["pos"], destination)
         self.log.info("route before probes: zone=%s exit=%s route=%s", zone, destination, route)
         if math.dist(state["pos"], route["approaches"][1][-1]) <= ARRIVAL_RADIUS:
@@ -424,7 +515,12 @@ class NavigationTest:
                 "origin": [client_x + center[0] * CURSOR_RADIUS, client_y + center[1] * CURSOR_RADIUS],
             }
         route = self.catalog.route_from_position(zone, state["pos"], destination)
-        follower = RouteFollower(route)
+        self.follow_route(selection, movement, state, route, axes, center)
+
+    def follow_route(self, selection, movement, state, route, axes, center):
+        zone = selection[0]
+        recorded = self.recordings is not None
+        follower = RecordedFollower(route) if recorded else RouteFollower(route)
         self.log.info("route after probes: waypoints=%s", follower.points)
         mode = "удержание ПКМ" if self.hold else "клики ПКМ"
         self.report(f"Калибровка завершена. Движение к выходу: {mode}. {self.route_key} — стоп.", route)
@@ -448,8 +544,10 @@ class NavigationTest:
                 target = follower.waypoint(position)
             except RouteDeviation as error:
                 recover = recover or str(error)
-            if recover or (not follower.approaching_exit and now >= next_plan
-                           and math.dist(position, plan_position) >= 1 and target is not None):
+            if recorded and recover:
+                raise TestStopped(recover + " Воспроизведение остановлено.")
+            if not recorded and (recover or (not follower.approaching_exit and now >= next_plan
+                           and math.dist(position, plan_position) >= 1 and target is not None)):
                 if recover:
                     movement.release()
                     if hold:
@@ -459,7 +557,7 @@ class NavigationTest:
                 # Once the final off-road approach has started, replanning from
                 # the road would send the character backwards to its exit anchor.
                 if not follower.approaching_exit:
-                    route = self.catalog.route_from_position(zone, position, destination)
+                    route = self.catalog.route_from_position(zone, position, selection[1])
                     follower = RouteFollower(route)
                     with self.lock:
                         if selection == self.selection:
@@ -486,7 +584,7 @@ class NavigationTest:
                 wrong_steps = 0
             before, after = self.pulse(
                 selection, movement, cursor_direction(axes, center, position, target, correction),
-                distance=min(1.5, math.dist(position, target) - .5),
+                distance=max(.3, min(1.5, math.dist(position, target) - .3)),
                 settle=0 if hold else .12, latest=2,
                 label=f"route point {follower.index}", hold=hold)
             direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
@@ -522,13 +620,15 @@ class NavigationTest:
         self.log.setLevel(logging.INFO)
         self.report(f"Журнал теста: {LOG_PATH}")
         try:
-            with WindowsMovement(combined=self.combined) as movement:
+            with WindowsMovement(combined=self.combined, recording=self.recordings is not None) as movement:
                 while not self.stopped.wait(.025):
                     key = 1 if self.manual_pending else movement.hotkey_pressed()
                     self.manual_pending = False
                     if key:
                         try:
-                            if self.manual or (self.combined and key == 1):
+                            if key == 4 and self.recordings is not None:
+                                self.toggle_recording(movement)
+                            elif self.manual or (self.combined and key == 1):
                                 self.start_manual_calibration(movement)
                             else:
                                 self.manual_zone = None

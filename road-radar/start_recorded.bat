@@ -23,16 +23,9 @@ if errorlevel 1 (
 git clone --depth 1 https://github.com/ao-data/ao-bin-dumps.git ao-bin-dumps
 if errorlevel 1 exit /b 1
 :run
-set "TEST_ARGS="
-if defined ROAD_RADAR_TEST set "TEST_ARGS=--test-walk"
-if defined ROAD_RADAR_TEST_HOLD set "TEST_ARGS=--test-walk --test-hold"
-if defined ROAD_RADAR_TEST_MANUAL set "TEST_ARGS=--test-manual --no-browser"
-if defined ROAD_RADAR_COMBINED set "TEST_ARGS=--test-combined"
-set "OVERLAY_ARGS="
-if defined ROAD_RADAR_OVERLAY set "OVERLAY_ARGS=--overlay %ROAD_RADAR_OVERLAY%"
 if "%~1"=="--demo" (
-    py -3 server.py --demo %OVERLAY_ARGS% %TEST_ARGS%
+    py -3 server.py --demo --recorded
 ) else (
-    py -3 server.py --sniffer "%SNIFFER%" %OVERLAY_ARGS% %TEST_ARGS%
+    py -3 server.py --sniffer "%SNIFFER%" --recorded
 )
 exit /b %errorlevel%

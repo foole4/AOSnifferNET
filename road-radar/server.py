@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from maps import MapCatalog
 from navigation_test import NavigationTest
+from recorded_routes import RecordedRoutes
 from trails import Trails
 
 HERE = Path(__file__).resolve().parent
@@ -34,7 +35,7 @@ def valid_point(pos):
 
 
 class Capture:
-    def __init__(self, catalog=None, trails=None):
+    def __init__(self, catalog=None, trails=None, recordings=None):
         self.lock = threading.Lock()
         self.state = {"zone": None, "pos": None, "updated": None, "status": "Ожидаем Join"}
         self.objects = {}
@@ -42,6 +43,7 @@ class Capture:
         self.moves = deque(maxlen=64)
         self.catalog = catalog
         self.trails = trails or Trails()
+        self.recordings = recordings
 
     def update(self, **values):
         with self.lock:
@@ -130,6 +132,8 @@ class Capture:
                         self.objects.clear()
                         self.moves.clear()
                         self.trails.reset()
+                        if self.recordings is not None:
+                            self.recordings.on_join()
                         name = self.catalog.zone_names.get(zone) if self.catalog else None
                         self.state.update(zone=zone, zone_name=name, pos=pos,
                                           target=None, updated=time.time(), status="Join")
@@ -144,7 +148,10 @@ class Capture:
                                           updated=now, status="Move")
                         self.moves.append({"time": now, "pos": pos,
                                            "target": target if valid_point(target) else None})
-                        self.trails.observe(self.state["zone"], pos, time.monotonic())
+                        if self.recordings is not None:
+                            self.recordings.observe(self.state["zone"], pos, time.monotonic())
+                        else:
+                            self.trails.observe(self.state["zone"], pos, time.monotonic())
                 else:
                     self.update(status="Сниффер получает Move · ожидаем Join для определения зоны")
         except (ValueError, TypeError, AttributeError, OverflowError):
@@ -184,7 +191,13 @@ def handler_for(catalog, capture, navigation_test=None):
                 if not all(isinstance(value, str) for value in (zone, destination)):
                     raise ValueError("Некорректный запрос маршрута")
                 if self.path == "/api/test/route":
-                    route = navigation_test.select(zone, destination)
+                    if navigation_test.recordings is not None:
+                        source = selection.get("from")
+                        if not isinstance(source, str):
+                            raise ValueError("Выберите два выхода.")
+                        route = navigation_test.select_recorded(zone, source, destination, selection.get("width"))
+                    else:
+                        route = navigation_test.select(zone, destination)
                 else:
                     source = selection.get("from")
                     if not isinstance(source, str):
@@ -211,6 +224,8 @@ def handler_for(catalog, capture, navigation_test=None):
                         response["navigation_test"] = navigation_test.snapshot(response["zone"])
                 elif url.path == "/api/map":
                     response = catalog.load(query.get("zone", [""])[0])
+                    if capture.recordings is not None:
+                        response = {**response, "edges": [], "joins": [], "nodes": []}
                 elif url.path == "/api/route":
                     response = catalog.route(*(query.get(key, [""])[0]
                                                for key in ("zone", "from", "to")))
@@ -256,9 +271,10 @@ def main():
     test_mode.add_argument("--test-walk", action="store_true")
     test_mode.add_argument("--test-manual", action="store_true")
     test_mode.add_argument("--test-combined", action="store_true")
+    test_mode.add_argument("--recorded", action="store_true")
     parser.add_argument("--test-hold", action="store_true")
     args = parser.parse_args()
-    movement_test = args.test_walk or args.test_manual or args.test_combined
+    movement_test = args.test_walk or args.test_manual or args.test_combined or args.recorded
     if movement_test and not args.demo and sys.platform != "win32":
         parser.error("The movement test requires Windows.")
     if args.overlay and sys.platform != "win32":
@@ -269,11 +285,13 @@ def main():
         parser.error("Map dump is missing cluster/ or templates/.")
     if not args.demo and (not args.sniffer or not args.sniffer.is_file()):
         parser.error("Pass the path to AOSnifferNET.exe using --sniffer.")
-    trails = Trails(None if args.demo else HERE / "walked-paths.sqlite3")
+    trails = Trails(None if args.demo or args.recorded else HERE / "walked-paths.sqlite3")
+    recordings = RecordedRoutes(None if args.demo else HERE / "recorded-routes.json") if args.recorded else None
     catalog = MapCatalog(args.data, trails)
-    capture = Capture(catalog, trails)
+    capture = Capture(catalog, trails, recordings)
     navigation_test = (NavigationTest(catalog, capture, hold=args.test_hold, manual=args.test_manual,
-                                      combined=args.test_combined) if movement_test else None)
+                                      combined=args.test_combined or args.recorded, recordings=recordings)
+                       if movement_test else None)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture, navigation_test)) as server:
         child = None
         overlay = None
@@ -312,7 +330,8 @@ def main():
                 ctypes.windll.user32.SetProcessDPIAware()
                 driver = threading.Thread(target=navigation_test.run)
                 driver.start()
-                print("[test] F1 = manual calibration, F2 = route start/stop." if args.test_combined else
+                print("[test] F1 = calibration, F2 = playback, F4 = record/save." if args.recorded else
+                      "[test] F1 = manual calibration, F2 = route start/stop." if args.test_combined else
                       "[test] F1 in Albion Online to start or stop.", flush=True)
             if not args.no_browser:
                 webbrowser.open(address)
