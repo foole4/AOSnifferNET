@@ -19,12 +19,32 @@ from navigation_test import projection_vector
 PROFILE = Path(__file__).with_name("overlay-settings.json")
 TRANSPARENT = "#ff00ff"
 OBJECT_COLORS = {
-    "mob": "#ff825f", "resource": "#9fff62", "fish": "#51befa",
-    "bobber": "#78d7ff", "building": "#eeb78a", "loot": "#fcd257",
+    "fish": "#51befa", "bobber": "#78d7ff", "building": "#eeb78a", "loot": "#fcd257",
     "mount": "#d8bc7c", "portal": "#eee1ff", "player": "#e28bff", "track": "#fbaf62",
 }
 OBJECT_SYMBOLS = {"fish": "Р", "bobber": "П", "building": "С", "loot": "Л",
                   "mount": "М", "portal": "В", "player": "И", "track": "Т"}
+BADGE_BACKGROUND = "#18222b"
+TIER_COLORS = {1: "#c7ccd2", 2: "#e4bc8f", 3: "#a4e884", 4: "#70beff",
+               5: "#ff7e77", 6: "#ffac53", 7: "#ffe473", 8: "#f5f9ff"}
+# Each icon has a color, a silhouette, and optional dark details on a 20-pixel grid.
+OBJECT_ICONS = {
+    "mob": ("#ff825f", (-7, -7, -3, -4, 3, -4, 7, -7, 7, 2, 4, 5,
+                         2, 5, 2, 7, -2, 7, -2, 5, -4, 5, -7, 2),
+            ((-4, -1, -2, 1), (4, -1, 2, 1))),
+    "WOOD": ("#dfa56c", (-6, 5, -1, 7, 7, 0, 7, -4, 2, -7, -6, 0),
+             ((-6, 0, -1, 2, -1, 7), (1, 1, 5, -3))),
+    "ROCK": ("#bec6d3", (-8, 4, -6, -2, -2, -6, 4, -5, 8, 1, 6, 6, -4, 7),
+             ((-6, -2, 0, 1, 4, -5), (0, 1, 1, 6))),
+    "FIBER": ("#9fff85", (-1, 7, -2, 3, -6, 1, -7, -5, -3, -4, -1, -1,
+                           0, -7, 3, -6, 2, 0, 5, -3, 8, -3, 6, 2, 1, 4, 1, 7), ()),
+    "HIDE": ("#ffc490", (-7, -6, -3, -7, 0, -4, 3, -7, 7, -6, 5, -1,
+                          5, 1, 7, 6, 3, 7, 0, 4, -3, 7, -7, 6, -5, 1, -5, -1), ()),
+    "ORE": ("#9cddff", (-7, 5, -7, 0, -4, -3, -3, 0, 0, -7, 4, -5, 4, 0,
+                         7, -1, 8, 4, 3, 7, -3, 7),
+            ((-3, 0, -2, 5), (4, -5, 1, 0, 1, 6), (4, 0, 4, 5))),
+    "resource": ("#9fff62", (0, -7, 7, 0, 0, 7, -7, 0), ()),
+}
 DEFAULT = {"x": 0, "y": 0, "sx": 12, "sy": 8, "angle_x": 0, "angle_y": 0, "angle_z": 0,
            "shear": 0, "flip_x": False, "flip_y": False, "opacity": 0.60}
 
@@ -408,7 +428,7 @@ class Overlay:
             canvas.create_text(self.width // 2, 26, fill="white",
                                text=f'Зона {self.state.get("zone") or "—"}  ·  '
                                     f'{self.state.get("status", "Ожидаем радар")}  ·  '
-                                    'голубой — персонаж, зелёный — ресурс, оранжевый — монстр')
+                                    'голубая точка — персонаж, рога — монстр, T1–T8 — тир ресурса')
 
     def draw_test(self):
         test = self.state.get("navigation_test", {})
@@ -455,7 +475,7 @@ class Overlay:
                 self.canvas.create_line(*transform(a), *transform(b), fill="#4bdccd", width=4)
             if route:
                 self.draw_route(route, transform)
-            self.draw_objects(transform, radius=9)
+            self.draw_objects(transform)
             self.dot(origin, "#56ebff", 7)
         if test.get("cursor"):
             self.dot(test["cursor"], "#ff70e0", 6)
@@ -490,18 +510,47 @@ class Overlay:
             self.canvas.create_line(*fit(a), *fit(b), fill="#4bdccd", width=2)
         if route:
             self.draw_route(route, fit, width=2, pixels_per_unit=scale)
-        self.draw_objects(fit, radius=3, labels=False)
+        self.draw_objects(fit, radius=4)
         if player:
             self.dot(fit(player), "#56ebff", 4)
 
-    def draw_objects(self, transform, radius=5, labels=True):
+    def draw_objects(self, transform, radius=10):
+        compact = radius < 8
         for item in self.state.get("objects", ()):
             kind = item["kind"]
-            point = transform(item["pos"])
-            self.dot(point, OBJECT_COLORS.get(kind, "#ffffff"), radius)
-            if labels and kind in OBJECT_SYMBOLS and 0 <= point[0] < self.width and 0 <= point[1] < self.height:
-                self.canvas.create_text(*point, fill="#14211d", text=OBJECT_SYMBOLS[kind],
-                                        font=("Segoe UI", 9, "bold"))
+            x, y = transform(item["pos"])
+            if not (0 <= x < self.width and 0 <= y < self.height):
+                continue
+            key = item.get("family") if kind == "resource" else kind
+            icon = OBJECT_ICONS.get(key) or OBJECT_ICONS.get(kind)
+            color = icon[0] if icon else OBJECT_COLORS.get(kind, "#ffffff")
+            tier = item.get("tier") if kind == "resource" else None
+            tier_color = TIER_COLORS.get(tier)
+            self.canvas.create_rectangle(x-radius, y-radius, x+radius, y+radius,
+                                         fill=BADGE_BACKGROUND, outline=tier_color or color)
+            if icon:
+                self.draw_object_icon(x, y, radius, icon, compact)
+            else:
+                self.canvas.create_text(x, y, text=OBJECT_SYMBOLS.get(kind, "?"), fill=color,
+                                        font=("Segoe UI", -6 if compact else -12, "bold"))
+            if tier_color and not compact:
+                self.canvas.create_rectangle(x+radius-2, y+radius-5, x+radius+14, y+radius+7,
+                                             fill=BADGE_BACKGROUND, outline=tier_color)
+                self.canvas.create_text(x+radius+6, y+radius+1, text=f"T{tier}", fill=tier_color,
+                                        font=("Segoe UI", -9, "bold"))
+
+    def draw_object_icon(self, x, y, radius, icon, compact):
+        color, silhouette, details = icon
+        scale = radius / 10
+
+        def place(coords):
+            return tuple(origin + offset * scale for origin, offset in
+                         zip((x, y) * (len(coords) // 2), coords))
+
+        self.canvas.create_polygon(*place(silhouette), fill=color)
+        if not compact:
+            for line in details:
+                self.canvas.create_line(*place(line), fill=BADGE_BACKGROUND, width=1)
 
     def draw_roads(self, zone_map, transform):
         if "error" in zone_map:

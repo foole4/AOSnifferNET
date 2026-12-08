@@ -11,6 +11,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from xml.etree import ElementTree as ET
 
 from maps import MapCatalog
 from navigation_test import NavigationTest
@@ -35,8 +36,17 @@ def valid_point(pos):
             all(type(value) in (int, float) and math.isfinite(value) for value in pos))
 
 
+def load_resource_families(path):
+    try:
+        entries = ET.parse(path).getroot().findall("Harvestable")
+    except (OSError, ET.ParseError):
+        return {}
+    # The network type is the zero-based position in the full harvestables table.
+    return {index: entry.get("resource") for index, entry in enumerate(entries)}
+
+
 class Capture:
-    def __init__(self, catalog=None, trails=None, recordings=None, atlas=None):
+    def __init__(self, catalog=None, trails=None, recordings=None, atlas=None, resource_families=None):
         self.lock = threading.Lock()
         self.state = {"zone": None, "pos": None, "updated": None, "status": "Ожидаем Join"}
         self.objects = {}
@@ -46,6 +56,7 @@ class Capture:
         self.trails = trails or Trails()
         self.recordings = recordings
         self.atlas = atlas
+        self.resource_families = resource_families if resource_families is not None else {}
 
     def update(self, **values):
         with self.lock:
@@ -94,8 +105,16 @@ class Capture:
                     identity = (event, *pos)
                 if type(identity) not in (int, tuple):
                     continue
-                self.objects[identity] = {"kind": SPAWNS[event],
-                                          "pos": None if event == "NewCharacter" and pos == [0, 0] else pos}
+                item = {"kind": SPAWNS[event],
+                        "pos": None if event == "NewCharacter" and pos == [0, 0] else pos}
+                if item["kind"] == "resource":
+                    resource_type, tier = entry.get("type"), entry.get("tier")
+                    if type(resource_type) is int:
+                        item["type"] = resource_type
+                        item["family"] = self.resource_families.get(resource_type)
+                    if type(tier) is int and 1 <= tier <= 8:
+                        item["tier"] = tier
+                self.objects[identity] = item
 
     def accept(self, line):
         line = line.strip()
@@ -338,7 +357,8 @@ def main():
     catalog = MapCatalog(args.data, trails, custom_exits=custom_exits)
     atlas = WorldAtlas(catalog, recordings, LocalData(None if args.demo else HERE / "world-links.json")) if recordings else None
     profiles = LocalData(None if args.demo else HERE / "zone-profiles.json") if recordings else None
-    capture = Capture(catalog, trails, recordings, atlas)
+    resource_families = load_resource_families(args.data / "harvestables.xml")
+    capture = Capture(catalog, trails, recordings, atlas, resource_families=resource_families)
     navigation_test = (NavigationTest(catalog, capture, hold=args.test_hold, manual=args.test_manual,
                                       combined=args.test_combined or args.recorded, recordings=recordings,
                                       atlas=atlas, profiles=profiles)
@@ -350,8 +370,14 @@ def main():
         try:
             if args.demo:
                 capture.update(zone="0201", pos=[40, 60], status="Демо · тестовая позиция")
-                capture.accept_object("NewMob", {"id": 1, "pos": [48, 67]})
-                capture.accept_object("NewHarvestableObject", {"id": 2, "pos": [28, 58]})
+                capture.accept_object("NewMob", {"id": 1, "pos": [48, 73]})
+                for identity, (resource_type, tier, pos) in enumerate((
+                    (0, 3, [28, 67]), (7, 4, [52, 64]), (14, 5, [28, 60]),
+                    (20, 6, [52, 56]), (27, 8, [28, 53]),
+                ), start=2):
+                    capture.accept_object("NewHarvestableObject", {
+                        "id": identity, "type": resource_type, "tier": tier, "pos": pos,
+                    })
             else:
                 exe = args.sniffer.resolve()
                 try:
