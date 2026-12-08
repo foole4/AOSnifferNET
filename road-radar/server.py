@@ -175,8 +175,11 @@ class Capture:
 def handler_for(catalog, capture, navigation_test=None):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            if self.path != "/api/overlay/route" and (
-                    self.path != "/api/test/route" or navigation_test is None or navigation_test.manual):
+            route_path = self.path in ("/api/overlay/route", "/api/test/route")
+            playback_path = self.path == "/api/recorded/goal"
+            if (not route_path and not playback_path
+                    or self.path == "/api/test/route" and (navigation_test is None or navigation_test.manual)
+                    or playback_path and (navigation_test is None or navigation_test.recordings is None)):
                 self.send_error(404)
                 return
             if self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}":
@@ -190,12 +193,16 @@ def handler_for(catalog, capture, navigation_test=None):
                 zone, destination = (selection.get(key) for key in ("zone", "to"))
                 if not all(isinstance(value, str) for value in (zone, destination)):
                     raise ValueError("Некорректный запрос маршрута")
-                if self.path == "/api/test/route":
+                if playback_path:
+                    navigation_test.select_playback(zone, destination)
+                    route = navigation_test.snapshot(zone)["route"]
+                elif self.path == "/api/test/route":
                     if navigation_test.recordings is not None:
                         source = selection.get("from")
                         if not isinstance(source, str):
                             raise ValueError("Выберите два выхода.")
-                        route = navigation_test.select_recorded(zone, source, destination, selection.get("width"))
+                        route = navigation_test.select_recorded(zone, source, destination, selection.get("width"),
+                                                                selection.get("update_width") is True)
                     else:
                         route = navigation_test.select(zone, destination)
                 else:

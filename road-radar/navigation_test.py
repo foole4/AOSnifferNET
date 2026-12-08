@@ -120,22 +120,25 @@ class RecordedFollower(RouteFollower):
     def __init__(self, route):
         self.points = route["points"]
         self.half_width = route["width"] / 2
+        self.segment_widths = route.get("segment_widths")
         self.index = 0
 
     def waypoint(self, position):
         while self.index < len(self.points):
+            if self.index and self.segment_widths:
+                self.half_width = self.segment_widths[self.index - 1] / 2
             target = self.points[self.index]
             distance = math.dist(position, target)
             if self.index == 0:
                 if distance > self.half_width:
-                    raise TestStopped("Встаньте в коридор у начала записанного маршрута.")
+                    raise TestStopped("Войдите в коридор у ближайшего участка записанной дороги.")
                 self.index += 1
                 continue
             previous = self.points[self.index - 1]
             nearest = project_on_edge(position, previous, target)
             ahead = sum((p - t) * (t - a) for p, t, a in zip(position, target, previous))
             if math.dist(position, nearest) > self.half_width:
-                raise TestStopped("Персонаж вышел за пределы записанного коридора. Вернитесь к старту.")
+                raise TestStopped("Персонаж вышел за пределы записанного коридора. Вернитесь на дорогу и нажмите F2.")
             if distance <= min(.8, self.half_width / 2) or (ahead >= 0 and self.index < len(self.points) - 1):
                 self.index += 1
                 continue
@@ -150,6 +153,8 @@ class NavigationTest:
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.selection = None
+        self.playback = None
+        self.playing_route = None
         self.status = ("Ручной режим. F1 в игре — калибровка." if manual else
                        "Выберите один выход. F1 в игре — запуск/стоп.")
         self.route = None
@@ -194,7 +199,7 @@ class NavigationTest:
                            if route else "Выберите один выход.")
         return route
 
-    def select_recorded(self, zone, source, destination, width):
+    def select_recorded(self, zone, source, destination, width, update_width=True):
         if zone != self.capture.snapshot()["zone"]:
             raise ValueError("Зона изменилась, выберите выходы заново.")
         if type(width) not in (int, float) or not 2 <= width <= 30:
@@ -205,12 +210,26 @@ class NavigationTest:
             if source not in exits or destination not in exits:
                 raise ValueError("Выберите два выхода текущей зоны.")
             selection = (zone, source, destination, width)
+            saved, _, _ = self.recordings.snapshot(selection)
+            if saved and not update_width:
+                selection = (zone, source, destination, saved["width"])
             self.recordings.select(selection)
         elif self.recordings.snapshot(None)[1]:
             raise ValueError("Сначала завершите запись клавишей F4.")
         with self.lock:
             self.selection = selection
         return self.recordings.snapshot(selection)[0]
+
+    def select_playback(self, zone, goal):
+        if zone != self.capture.snapshot()["zone"]:
+            raise ValueError("Зона изменилась, выберите цель заново.")
+        if goal and goal not in {entry["id"] for entry in self.catalog.load(zone)["exits"]}:
+            raise ValueError("Выберите выход текущей зоны.")
+        with self.lock:
+            previous = self.playback
+            self.playback = (zone, goal) if goal else None
+            if self.playback != previous:
+                self.playing_route = None
 
     def toggle_recording(self, movement):
         movement.claim_game()
@@ -223,16 +242,9 @@ class NavigationTest:
         self.recordings.toggle(selection, state["pos"], exits)
 
     def snapshot(self, zone):
+        if self.recordings is not None:
+            return self.recorded_snapshot(zone)
         with self.lock:
-            if self.recordings is not None:
-                selection = self.selection if self.selection and self.selection[0] == zone else None
-                route, recording, status = self.recordings.snapshot(selection)
-                return {"recorded": True, "route": route, "recording": recording,
-                        "record_status": status, "status": self.status, "key": "F2",
-                        "source": selection[1] if selection else "", "destination": selection[2] if selection else "",
-                        "width": selection[3] if selection else None,
-                        "projection": self.projection if self.projection and self.projection["zone"] == zone else None,
-                        "cursor": self.cursor}
             if not self.manual and not self.combined and (not self.selection or self.selection[0] != zone):
                 return {"route": None, "status": self.status, "destination": ""}
             current_goal = self.selection and self.selection[0] == zone
@@ -241,6 +253,22 @@ class NavigationTest:
                     "destination": self.selection[1] if current_goal else "",
                     "projection": self.projection if self.projection and self.projection["zone"] == zone else None,
                     "cursor": self.cursor}
+
+    def recorded_snapshot(self, zone):
+        with self.lock:
+            selection = self.selection if self.selection and self.selection[0] == zone else None
+            goal = self.playback[1] if self.playback and self.playback[0] == zone else ""
+            projection = self.projection if self.projection and self.projection["zone"] == zone else None
+            playing, status, cursor = self.playing_route, self.status, self.cursor
+        route, recording, record_status = self.recordings.snapshot(selection)
+        player = self.capture.snapshot()
+        if goal and not recording:
+            route = playing or (self.recordings.plan(zone, player["pos"], goal)
+                                if player["zone"] == zone and player["pos"] is not None else None)
+        return {"recorded": True, "route": route, "recording": recording, "record_status": record_status,
+                "status": status, "key": "F2", "goal": goal, "playing": bool(goal and playing),
+                "source": selection[1] if selection else "", "destination": selection[2] if selection else "",
+                "width": selection[3] if selection else None, "projection": projection, "cursor": cursor}
 
     def report(self, message, route=None):
         with self.lock:
@@ -258,7 +286,8 @@ class NavigationTest:
             raise TestStopped("Остановлено.")
         movement.require_focus()
         with self.lock:
-            if selection != self.selection:
+            current = self.playback if self.recordings is not None else self.selection
+            if selection != current:
                 raise TestStopped(f"Выбран другой выход. Нажмите {self.route_key} для нового запуска.")
         state = self.capture.snapshot()
         if state["zone"] != selection[0]:
@@ -455,7 +484,7 @@ class NavigationTest:
         if self.manual:
             raise TestStopped("Управление персонажем доступно в start_test.bat.")
         with self.lock:
-            selection = self.selection
+            selection = self.playback if self.recordings is not None else self.selection
             saved_projection = self.projection
             if self.recordings is None:
                 self.projection = None
@@ -469,11 +498,13 @@ class NavigationTest:
         state = self.telemetry(selection, movement, latest=10)
         zone = selection[0]
         if self.recordings is not None:
-            route, recording, _ = self.recordings.snapshot(selection)
-            if recording or not route:
-                raise TestStopped("Сначала запишите этот маршрут и сохраните его через F4.")
-            if math.dist(state["pos"], route["points"][0]) > route["width"] / 2:
-                raise TestStopped("Встаньте в коридор у начала записанного маршрута.")
+            if self.recordings.snapshot(None)[1]:
+                raise TestStopped("Сначала завершите запись клавишей F4.")
+            route = self.recordings.plan(zone, state["pos"], selection[1])
+            if not route:
+                raise TestStopped("К выбранному выходу пока нет записанной дороги.")
+            if not route["in_corridor"]:
+                raise TestStopped("Подойдите к записанной дороге по пунктиру на карте, затем нажмите F2.")
             profile = saved_projection.get("profile") if saved_projection and saved_projection["zone"] == zone else None
             if not profile:
                 raise TestStopped("Сначала нажмите F1 и завершите калибровку по ручным кликам.")
@@ -489,7 +520,14 @@ class NavigationTest:
             center = profile["x"] / CURSOR_RADIUS, profile["y"] / CURSOR_RADIUS
             with self.lock:
                 self.projection = saved_projection
-            self.follow_route(selection, movement, state, route, axes, center)
+                if self.playback != selection:
+                    raise TestStopped("Цель изменилась. Нажмите F2 для нового запуска.")
+                self.playing_route = route
+            try:
+                self.follow_route(selection, movement, state, route, axes, center)
+            finally:
+                with self.lock:
+                    self.playing_route = None
             return
         destination = selection[1]
         route = self.catalog.route_from_position(zone, state["pos"], destination)

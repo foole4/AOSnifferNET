@@ -519,14 +519,20 @@ class Overlay:
 
     def draw_route(self, route, transform, width=4, pixels_per_unit=None):
         if "width" in route:
-            radius = route["width"] / 2
             points = route["points"]
-            if pixels_per_unit is not None and len(points) > 1:
-                self.canvas.create_line(*(coord for p in points for coord in transform(p)),
-                                        fill="#80ff9f", stipple="gray25",
-                                        width=max(1, route["width"] * pixels_per_unit),
-                                        capstyle="round", joinstyle="round")
-            for a, b in zip(points, points[1:]) if pixels_per_unit is None else ():
+            widths = route.get("segment_widths") or [route["width"]] * max(0, len(points)-1)
+            start = 0
+            if pixels_per_unit is not None:
+                for index, band_width in enumerate(widths):
+                    if index + 1 < len(widths) and widths[index + 1] == band_width:
+                        continue
+                    self.canvas.create_line(*(coord for p in points[start:index+2] for coord in transform(p)),
+                                            fill="#80ff9f", stipple="gray25",
+                                            width=max(1, band_width * pixels_per_unit),
+                                            capstyle="round", joinstyle="round")
+                    start = index + 1
+            for a, b, band_width in zip(points, points[1:], widths) if pixels_per_unit is None else ():
+                radius = band_width / 2
                 dx, dy = b[0] - a[0], b[1] - a[1]
                 length = math.hypot(dx, dy)
                 if not length:
