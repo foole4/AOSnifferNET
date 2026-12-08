@@ -139,8 +139,9 @@ def make_click_through(window, enabled=True):
 class Overlay:
     def __init__(self, mode, address):
         self.calibrating = mode == "calibrate"
-        self.testing = mode == "test"
-        self.settings = DEFAULT.copy() if self.testing else load_profile(PROFILE, required=mode == "route")
+        self.testing = mode in ("test", "manual")
+        self.manual = mode == "manual"
+        self.settings = DEFAULT.copy() if mode == "test" else load_profile(PROFILE, required=mode == "route")
         self.messages = Queue(maxsize=1)
         self.stopped = threading.Event()
         self.toggle_requested = threading.Event()
@@ -374,11 +375,18 @@ class Overlay:
         self.canvas.create_text(self.width // 2, 26, fill="white",
                                 text=test.get("status", "Ожидаем тест") + "  ·  F8 скрыть/показать")
         projection = test.get("projection")
+        if not projection and self.manual:
+            projection = {"profile": self.settings, "origin": (self.width / 2, self.height / 2)}
         player = self.state.get("pos")
         if projection and player:
             origin = projection["origin"]
+            profile = projection.get("profile")
+            if profile:
+                origin = origin[0] + profile["x"], origin[1] + profile["y"]
 
             def transform(point):
+                if profile:
+                    return project(point, player, origin, profile)
                 displacement = tuple(b - a for a, b in zip(player, point))
                 return tuple(pixel + value for pixel, value in zip(origin, projection_vector(projection, displacement)))
 
@@ -453,7 +461,7 @@ class Overlay:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("calibrate", "route", "test"))
+    parser.add_argument("mode", choices=("calibrate", "route", "test", "manual"))
     parser.add_argument("address")
     args = parser.parse_args()
     if sys.platform != "win32":

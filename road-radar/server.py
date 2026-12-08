@@ -137,7 +137,7 @@ def handler_for(catalog, capture, navigation_test=None):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             if self.path != "/api/overlay/route" and (
-                    self.path != "/api/test/route" or navigation_test is None):
+                    self.path != "/api/test/route" or navigation_test is None or navigation_test.manual):
                 self.send_error(404)
                 return
             if self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}":
@@ -170,7 +170,7 @@ def handler_for(catalog, capture, navigation_test=None):
             try:
                 if url.path == "/api/state":
                     response = capture.snapshot()
-                    if navigation_test is not None:
+                    if navigation_test is not None and not navigation_test.manual:
                         response["navigation_test"] = navigation_test.snapshot(response["zone"])
                 elif url.path == "/api/overlay":
                     response = capture.overlay_snapshot()
@@ -219,11 +219,12 @@ def main():
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--overlay", choices=("calibrate", "route"))
-    parser.add_argument("--test-walk", action="store_true")
+    test_mode = parser.add_mutually_exclusive_group()
+    test_mode.add_argument("--test-walk", action="store_true")
+    test_mode.add_argument("--test-manual", action="store_true")
     parser.add_argument("--test-hold", action="store_true")
-    parser.add_argument("--test-manual", action="store_true")
     args = parser.parse_args()
-    if args.test_walk and not args.demo and sys.platform != "win32":
+    if (args.test_walk or args.test_manual) and not args.demo and sys.platform != "win32":
         parser.error("The movement test requires Windows.")
     if args.overlay and sys.platform != "win32":
         parser.error("The desktop overlay requires Windows.")
@@ -236,7 +237,7 @@ def main():
     catalog = MapCatalog(args.data)
     capture = Capture()
     navigation_test = (NavigationTest(catalog, capture, hold=args.test_hold, manual=args.test_manual)
-                       if args.test_walk else None)
+                       if args.test_walk or args.test_manual else None)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture, navigation_test)) as server:
         child = None
         overlay = None
@@ -261,7 +262,9 @@ def main():
                     threading.Thread(target=capture.read, args=(child,), daemon=True).start()
             address = f"http://127.0.0.1:{server.server_port}"
             print(f"Albion Road Radar: {address}", flush=True)
-            overlay_mode = args.overlay or ("test" if navigation_test is not None and not args.demo else None)
+            overlay_mode = args.overlay
+            if navigation_test is not None and not args.demo:
+                overlay_mode = "manual" if navigation_test.manual else "test"
             if overlay_mode:
                 overlay = subprocess.Popen([sys.executable, str(HERE / "overlay.py"), overlay_mode, address])
             if navigation_test is not None and not args.demo:
