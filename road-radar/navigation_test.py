@@ -1,5 +1,6 @@
 import math
 import logging
+from bisect import bisect_right
 from collections import deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -74,13 +75,13 @@ def cursor_direction(axes, center, position, waypoint, correction=0):
                  for value, shift in zip(direction, center))
 
 
-def correct_heading(correction, before, after, target):
+def correct_heading(correction, before, after, target, gain=.6, max_step=math.pi / 8):
     dx, dy = (b - a for a, b in zip(before, after))
     if math.hypot(dx, dy) < .5 or math.dist(after, target) <= ARRIVAL_RADIUS:
         return correction
     x, y = (b - a for a, b in zip(before, target))
     error = math.atan2(dx * y - dy * x, dx * x + dy * y)
-    step = max(-math.pi / 8, min(math.pi / 8, .6 * error))
+    step = max(-max_step, min(max_step, gain * error))
     return math.remainder(correction + step, 2 * math.pi)
 
 
@@ -116,34 +117,60 @@ class RouteFollower:
         return None
 
 
-class RecordedFollower(RouteFollower):
+class RecordedFollower:
     def __init__(self, route):
         self.points = route["points"]
-        self.half_width = route["width"] / 2
-        self.segment_widths = route.get("segment_widths")
+        self.width = route["width"]
+        self.segment_widths = route.get("segment_widths") or [self.width] * (len(self.points) - 1)
+        self.distances = [0.]
+        for a, b in zip(self.points, self.points[1:]):
+            self.distances.append(self.distances[-1] + math.dist(a, b))
+        self.progress = 0.
+        self.last_position = None
         self.index = 0
 
+    def point_at(self, distance):
+        index = bisect_right(self.distances, distance) - 1
+        if index >= len(self.points) - 1:
+            return self.points[-1]
+        fraction = (distance - self.distances[index]) / (self.distances[index + 1] - self.distances[index])
+        a, b = self.points[index:index + 2]
+        return tuple(x + (y - x) * fraction for x, y in zip(a, b))
+
+    def remaining(self, position):
+        return self.distances[-1] - self.progress + math.dist(position, self.point_at(self.progress))
+
     def waypoint(self, position):
-        while self.index < len(self.points):
-            if self.index and self.segment_widths:
-                self.half_width = self.segment_widths[self.index - 1] / 2
-            target = self.points[self.index]
-            distance = math.dist(position, target)
-            if self.index == 0:
-                if distance > self.half_width:
-                    raise TestStopped("Войдите в коридор у ближайшего участка записанной дороги.")
-                self.index += 1
-                continue
-            previous = self.points[self.index - 1]
-            nearest = project_on_edge(position, previous, target)
-            ahead = sum((p - t) * (t - a) for p, t, a in zip(position, target, previous))
-            if math.dist(position, nearest) > self.half_width:
-                raise TestStopped("Персонаж вышел за пределы записанного коридора. Вернитесь на дорогу и нажмите F2.")
-            if distance <= min(.8, self.half_width / 2) or (ahead >= 0 and self.index < len(self.points) - 1):
-                self.index += 1
-                continue
-            return target
-        return None
+        length = self.distances[-1]
+        moved = math.dist(self.last_position, position) if self.last_position is not None else 0.
+        self.last_position = position
+        # Match local progress only. A nearby bend or crossing farther down
+        # the same recording must not pull the character off this section.
+        high = min(length, self.progress + max(3., moved * 2 + 1))
+        index = bisect_right(self.distances, self.progress) - 1
+        closest = math.dist(position, self.point_at(self.progress))
+        best_progress = self.progress
+        for segment in range(index, len(self.points) - 1):
+            lo = max(self.progress, self.distances[segment])
+            if lo >= high:
+                break
+            hi = min(high, self.distances[segment + 1])
+            a, b = self.point_at(lo), self.point_at(hi)
+            projected = project_on_edge(position, a, b)
+            offset = math.dist(position, projected)
+            if offset < closest:
+                closest = offset
+                best_progress = lo + math.dist(a, projected)
+        self.progress = best_progress
+        self.index = min(bisect_right(self.distances, self.progress), len(self.points) - 1)
+        width = self.segment_widths[self.index - 1] if self.index else self.width
+        if length - self.progress <= 4 and math.dist(position, self.points[-1]) <= 1.5:
+            return None
+        if closest > max(14., width * 2):
+            raise TestStopped("Персонаж слишком далеко от записанной дороги. Подойдите к ней и нажмите F2.")
+        excess = max(0., closest - width / 2)
+        lookahead = min(19., 6 + .4 * width + excess)
+        return self.point_at(min(length, self.progress + lookahead))
 
 
 class NavigationTest:
@@ -564,6 +591,7 @@ class NavigationTest:
         self.report(f"Калибровка завершена. Движение к выходу: {mode}. {self.route_key} — стоп.", route)
         deadline = time.monotonic() + 240
         previous_target = None
+        previous_index = None
         wrong_steps = 0
         still_steps = 0
         correction = 0.
@@ -614,11 +642,12 @@ class NavigationTest:
             if remaining + .5 < best_remaining:
                 best_remaining, last_progress = remaining, now
             elif now - last_progress >= RECOVERY_TIMEOUT:
-                raise TestStopped("Маршрут перестраивается, но продвижения к выходу нет 10 с.")
-            if target != previous_target:
+                raise TestStopped("Продвижения по маршруту нет 10 с.")
+            if (recorded and follower.index != previous_index) or (not recorded and target != previous_target):
                 self.report(f"Точка {follower.index}/{len(follower.points)-1}: "
                             f"({target[0]:.1f}, {target[1]:.1f}). {self.route_key} — стоп.")
                 previous_target = target
+                previous_index = follower.index
                 wrong_steps = 0
             before, after = self.pulse(
                 selection, movement, cursor_direction(axes, center, position, target, correction),
@@ -626,7 +655,10 @@ class NavigationTest:
                 settle=0 if hold else .12, latest=2,
                 label=f"route point {follower.index}", hold=hold)
             direction = sum((b - a) * (goal - a) for a, b, goal in zip(before, after, target))
-            correction = correct_heading(correction, before, after, target)
+            if recorded:
+                correction = correct_heading(correction, before, after, target, gain=.22, max_step=math.pi / 20)
+            else:
+                correction = correct_heading(correction, before, after, target)
             self.log.info("route progress: target=%s remaining_before=%.3f remaining_after=%.3f "
                           "dot=%.3f heading_correction_deg=%+.1f", target, math.dist(before, target),
                           math.dist(after, target), direction, math.degrees(correction))
@@ -636,7 +668,7 @@ class NavigationTest:
                 still_steps = 0
             elif still_steps >= 3:
                 raise TestStopped("Три команды ПКМ подряд без заметного смещения. Проверьте препятствие или захват Move.")
-            if direction < 0 and math.dist(before, after) >= .5 and math.dist(after, target) > ARRIVAL_RADIUS:
+            if not recorded and direction < 0 and math.dist(before, after) >= .5 and math.dist(after, target) > ARRIVAL_RADIUS:
                 wrong_steps += 1
                 if wrong_steps >= 2:
                     recover = "Две команды подряд увели от точки маршрута."
