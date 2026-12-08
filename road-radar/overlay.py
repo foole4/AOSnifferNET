@@ -431,10 +431,12 @@ class Overlay:
             projection = {"profile": self.settings, "origin": (self.width / 2, self.height / 2)}
         player = self.state.get("pos")
         if projection and player:
-            origin = projection["origin"]
+            origin = projection.get("origin") or (self.width / 2, self.height / 2)
             profile = projection.get("profile")
             if profile:
                 origin = origin[0] + profile["x"], origin[1] + profile["y"]
+            elif not projection.get("origin"):
+                origin = tuple(a + b for a, b in zip(origin, projection.get("offset", (0, 0))))
 
             def transform(point):
                 if profile:

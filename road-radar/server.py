@@ -16,6 +16,7 @@ from maps import MapCatalog
 from navigation_test import NavigationTest
 from recorded_routes import RecordedRoutes
 from trails import Trails
+from world_atlas import LocalData, WorldAtlas
 
 HERE = Path(__file__).resolve().parent
 LINE = re.compile(r"^\[(onResponse|onRequest|onEvent)\]\[\d+\]\s+(\w+):\s+(\{.*\})$")
@@ -35,7 +36,7 @@ def valid_point(pos):
 
 
 class Capture:
-    def __init__(self, catalog=None, trails=None, recordings=None):
+    def __init__(self, catalog=None, trails=None, recordings=None, atlas=None):
         self.lock = threading.Lock()
         self.state = {"zone": None, "pos": None, "updated": None, "status": "Ожидаем Join"}
         self.objects = {}
@@ -44,6 +45,7 @@ class Capture:
         self.catalog = catalog
         self.trails = trails or Trails()
         self.recordings = recordings
+        self.atlas = atlas
 
     def update(self, **values):
         with self.lock:
@@ -127,6 +129,12 @@ class Capture:
                 zone = str(data.get("cluster") or "").strip()
                 if zone:
                     with self.lock:
+                        now = time.time()
+                        if self.atlas:
+                            try:
+                                self.atlas.observe_join(self.state, zone, pos, now)
+                            except OSError as error:
+                                print(f"[radar] Could not save observed transition: {error}", flush=True)
                         if self.state["zone"] != zone:
                             self.route = None
                         self.objects.clear()
@@ -136,7 +144,7 @@ class Capture:
                             self.recordings.on_join()
                         name = self.catalog.zone_names.get(zone) if self.catalog else None
                         self.state.update(zone=zone, zone_name=name, pos=pos,
-                                          target=None, updated=time.time(), status="Join")
+                                          target=None, updated=now, status="Join")
                 else:
                     print("[radar] Join: missing zone", flush=True)
             elif event == "Move" and kind == "onRequest":
@@ -177,9 +185,12 @@ def handler_for(catalog, capture, navigation_test=None):
         def do_POST(self):
             route_path = self.path in ("/api/overlay/route", "/api/test/route")
             playback_path = self.path == "/api/recorded/goal"
-            if (not route_path and not playback_path
+            world_path = self.path == "/api/world/goal"
+            edit_path = self.path == "/api/recorded/edit"
+            if (not route_path and not playback_path and not world_path and not edit_path
                     or self.path == "/api/test/route" and (navigation_test is None or navigation_test.manual)
-                    or playback_path and (navigation_test is None or navigation_test.recordings is None)):
+                    or playback_path and (navigation_test is None or navigation_test.recordings is None)
+                    or (world_path or edit_path) and not capture.atlas):
                 self.send_error(404)
                 return
             if self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}":
@@ -193,7 +204,16 @@ def handler_for(catalog, capture, navigation_test=None):
                 zone, destination = (selection.get(key) for key in ("zone", "to"))
                 if not all(isinstance(value, str) for value in (zone, destination)):
                     raise ValueError("Некорректный запрос маршрута")
-                if playback_path:
+                if world_path:
+                    navigation_test.select_world(destination)
+                    route = None
+                elif edit_path:
+                    source = selection.get("from")
+                    if not isinstance(source, str) or zone != capture.snapshot()["zone"]:
+                        raise ValueError("Дорогу можно редактировать только в текущей зоне.")
+                    navigation_test.edit_road(zone, source, destination, selection)
+                    route = None
+                elif playback_path:
                     navigation_test.select_playback(zone, destination)
                     route = navigation_test.snapshot(zone)["route"]
                 elif self.path == "/api/test/route":
@@ -213,7 +233,7 @@ def handler_for(catalog, capture, navigation_test=None):
                     route = catalog.route(zone, source, destination) if source and destination and source != destination else None
                     capture.publish_route(zone, route)
                 self.send_bytes(json.dumps(route).encode(), "application/json")
-            except (AttributeError, ValueError) as error:
+            except (AttributeError, ValueError, OSError) as error:
                 self.send_bytes(json.dumps({"error": str(error)}).encode(), "application/json", 422)
 
         def do_GET(self):
@@ -230,17 +250,31 @@ def handler_for(catalog, capture, navigation_test=None):
                     if navigation_test is not None:
                         response["navigation_test"] = navigation_test.snapshot(response["zone"])
                 elif url.path == "/api/map":
-                    response = catalog.load(query.get("zone", [""])[0])
+                    zone = query.get("zone", [""])[0]
+                    response = catalog.load(zone)
                     if capture.recordings is not None:
                         response = {**response, "edges": [], "joins": [], "nodes": []}
+                    if capture.atlas:
+                        links = {link["exit"]: link["to_zone"] for link in capture.atlas.transitions.values()
+                                 if link["zone"] == zone}
+                        response["exits"] = [{**entry, "to_zone": links.get(entry["id"]),
+                                              "to_name": catalog.zone_names.get(links.get(entry["id"]),
+                                                                                links.get(entry["id"]))}
+                                             for entry in response["exits"]]
+                elif url.path == "/api/recorded/list" and capture.atlas:
+                    response = capture.recordings.all_roads(capture.snapshot()["zone"], geometry=True)
+                elif url.path == "/api/world" and capture.atlas:
+                    response = {**capture.atlas.snapshot(), **navigation_test.world_snapshot()}
                 elif url.path == "/api/route":
                     response = catalog.route(*(query.get(key, [""])[0]
                                                for key in ("zone", "from", "to")))
-                elif url.path in ("/", "/app.js", "/style.css"):
+                elif url.path in ("/", "/app.js", "/style.css", "/world.html", "/world.js"):
                     name, mime = {
                         "/": ("index.html", "text/html"),
                         "/app.js": ("app.js", "text/javascript"),
                         "/style.css": ("style.css", "text/css"),
+                        "/world.html": ("world.html", "text/html"),
+                        "/world.js": ("world.js", "text/javascript"),
                     }[url.path]
                     self.send_bytes((HERE / name).read_bytes(), mime)
                     return
@@ -295,9 +329,12 @@ def main():
     trails = Trails(None if args.demo or args.recorded else HERE / "walked-paths.sqlite3")
     recordings = RecordedRoutes(None if args.demo else HERE / "recorded-routes.json") if args.recorded else None
     catalog = MapCatalog(args.data, trails)
-    capture = Capture(catalog, trails, recordings)
+    atlas = WorldAtlas(catalog, recordings, LocalData(None if args.demo else HERE / "world-links.json")) if recordings else None
+    profiles = LocalData(None if args.demo else HERE / "zone-profiles.json") if recordings else None
+    capture = Capture(catalog, trails, recordings, atlas)
     navigation_test = (NavigationTest(catalog, capture, hold=args.test_hold, manual=args.test_manual,
-                                      combined=args.test_combined or args.recorded, recordings=recordings)
+                                      combined=args.test_combined or args.recorded, recordings=recordings,
+                                      atlas=atlas, profiles=profiles)
                        if movement_test else None)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture, navigation_test)) as server:
         child = None

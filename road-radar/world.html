@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Мировая карта · Albion Road Radar</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/world.js" defer></script>
+</head>
+<body>
+  <header>
+    <div><h1>Мировая карта</h1><p id="current-zone">Ожидаем данные зоны</p></div>
+    <div><a class="nav-link" href="/">Карта зоны</a><button id="reset-world" type="button">Вся схема</button></div>
+  </header>
+  <main>
+    <section class="map" aria-label="Наблюдавшиеся переходы между зонами">
+      <canvas id="world-map" aria-label="Схема известных переходов и дорог"></canvas>
+      <div class="legend"><span>● Текущая зона</span><span>● Есть запись</span><span>━ Маршрут</span></div>
+    </section>
+    <aside>
+      <h2>Целевая зона</h2>
+      <label for="world-goal">Поиск по имени или коду</label>
+      <input id="world-goal" type="search" autocomplete="off">
+      <select id="world-options" size="7" aria-label="Зоны мира"></select>
+      <button id="world-clear" type="button">Сбросить цель</button>
+      <p id="world-status" role="status"></p>
+      <ol id="world-itinerary"></ol>
+      <p id="world-run" role="status"></p>
+    </aside>
+  </main>
+</body>
+</html>

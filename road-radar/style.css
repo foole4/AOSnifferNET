@@ -26,3 +26,12 @@ hr { border: 0; border-top: 1px solid #40554a; margin: 20px 0 }
 [hidden] { display: none }
 
 .legend span:nth-child(4) { color: #4bdccd }
+
+.nav-link { color: #8ce4d2; display: inline-block; padding: .55rem .75rem }
+.road-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem; padding: .6rem 0; border-bottom: 1px solid #384947 }
+.road-row strong { grid-column: 1 / -1 }
+.road-row input[type=number] { width: 5rem }
+#world-map { cursor: grab }
+#world-map:active { cursor: grabbing }
+#world-goal { width: 100% }
+#world-options { width: 100%; min-height: 10rem }

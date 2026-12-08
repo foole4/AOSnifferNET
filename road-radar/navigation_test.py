@@ -33,6 +33,10 @@ class RouteDeviation(Exception):
     pass
 
 
+class ZoneChanged(TestStopped):
+    pass
+
+
 def calibration_axes(x_positive, x_negative, y_positive, y_negative):
     right = tuple((a - b) / 2 for a, b in zip(x_positive, x_negative))
     down = tuple((a - b) / 2 for a, b in zip(y_positive, y_negative))
@@ -56,6 +60,18 @@ def invert_axes(axes, displacement):
     x, y = displacement
     return ((x * down[1] - y * down[0]) / determinant,
             (y * right[0] - x * right[1]) / determinant)
+
+
+def profile_controls(profile):
+    sx = -profile["sx"] if profile["flip_x"] else profile["sx"]
+    sy = -profile["sy"] if profile["flip_y"] else profile["sy"]
+    angle = math.radians(profile["angle_z"])
+    sine, cosine = math.sin(angle), math.cos(angle)
+    direct = ((sx*cosine + profile["shear"]*sine, -sy*sine),
+              (-sx*sine + profile["shear"]*cosine, -sy*cosine), -sx*sy)
+    right = invert_axes(direct, (CURSOR_RADIUS, 0))
+    down = invert_axes(direct, (0, CURSOR_RADIUS))
+    return (right, down, right[0]*down[1] - right[1]*down[0]), (profile["x"]/CURSOR_RADIUS, profile["y"]/CURSOR_RADIUS)
 
 
 def projection_vector(projection, displacement):
@@ -174,7 +190,8 @@ class RecordedFollower:
 
 
 class NavigationTest:
-    def __init__(self, catalog, capture, hold=False, manual=False, combined=False, recordings=None):
+    def __init__(self, catalog, capture, hold=False, manual=False, combined=False, recordings=None,
+                 atlas=None, profiles=None):
         self.catalog = catalog
         self.capture = capture
         self.lock = threading.Lock()
@@ -189,6 +206,11 @@ class NavigationTest:
         self.manual = manual
         self.combined = combined
         self.recordings = recordings
+        self.atlas = atlas
+        self.profiles = profiles
+        self.world_goal = ""
+        self.world_running = False
+        self.window_center = None
         self.route_key = "F2" if combined else "F1"
         self.manual_pending = False
         if combined:
@@ -253,10 +275,56 @@ class NavigationTest:
         if goal and goal not in {entry["id"] for entry in self.catalog.load(zone)["exits"]}:
             raise ValueError("Выберите выход текущей зоны.")
         with self.lock:
+            self.world_goal = ""
             previous = self.playback
             self.playback = (zone, goal) if goal else None
             if self.playback != previous:
                 self.playing_route = None
+
+    def select_world(self, goal):
+        learned = {link["to_zone"] for link in self.atlas.transitions.values()}
+        if goal and goal not in self.catalog.zone_names and goal not in self.catalog.clusters and goal not in learned:
+            raise ValueError("Выберите зону из списка мира.")
+        with self.lock:
+            if self.world_goal != goal:
+                self.world_goal = goal
+                self.playback = None
+                self.playing_route = None
+
+    def world_snapshot(self):
+        state = self.capture.snapshot()
+        with self.lock:
+            goal, status, running = self.world_goal, self.status, self.world_running
+        result = {"current": state["zone"], "goal": goal, "status": status,
+                  "running": running, "itinerary": []}
+        if goal:
+            try:
+                result["itinerary"] = self.atlas.plan(state["zone"], state["pos"], goal)
+            except ValueError as error:
+                result["error"] = str(error)
+        return result
+
+    def edit_road(self, zone, source, target, data):
+        with self.lock:
+            if self.playing_route or self.world_running:
+                raise ValueError("Остановите воспроизведение перед редактированием.")
+            self.recordings.edit(zone, source, target, width=data.get("width"), name=data.get("name"),
+                                 delete=data.get("delete") is True)
+            if self.selection and self.recordings.key(self.selection) == self.recordings.key((zone, source, target)):
+                if data.get("delete") is True:
+                    self.selection = None
+                else:
+                    self.selection = (*self.selection[:3], data["width"])
+
+    def area_projection(self, zone):
+        saved = self.projection if self.projection and self.projection["zone"] == zone else (
+            self.profiles.get(zone) if self.profiles else None)
+        if not saved:
+            return None
+        restored = {"zone": zone, **saved, "origin": self.window_center or saved.get("origin")}
+        if "offset" in saved and self.window_center:
+            restored["origin"] = [a + b for a, b in zip(self.window_center, saved["offset"])]
+        return restored
 
     def toggle_recording(self, movement):
         movement.claim_game()
@@ -285,14 +353,22 @@ class NavigationTest:
         with self.lock:
             selection = self.selection if self.selection and self.selection[0] == zone else None
             goal = self.playback[1] if self.playback and self.playback[0] == zone else ""
-            projection = self.projection if self.projection and self.projection["zone"] == zone else None
+            world_goal = self.world_goal
+            projection = self.area_projection(zone)
             playing, status, cursor = self.playing_route, self.status, self.cursor
         route, recording, record_status = self.recordings.snapshot(selection)
         player = self.capture.snapshot()
+        if world_goal and not goal and not recording and player["zone"] == zone:
+            try:
+                itinerary = self.atlas.plan(zone, player["pos"], world_goal)
+                goal = itinerary[0]["exit"] if itinerary else ""
+            except ValueError:
+                pass
         if goal and not recording:
             route = playing or (self.recordings.plan(zone, player["pos"], goal)
                                 if player["zone"] == zone and player["pos"] is not None else None)
         return {"recorded": True, "route": route, "recording": recording, "record_status": record_status,
+                "roads_revision": self.recordings.revision,
                 "status": status, "key": "F2", "goal": goal, "playing": bool(goal and playing),
                 "source": selection[1] if selection else "", "destination": selection[2] if selection else "",
                 "width": selection[3] if selection else None, "projection": projection, "cursor": cursor}
@@ -318,7 +394,7 @@ class NavigationTest:
                 raise TestStopped(f"Выбран другой выход. Нажмите {self.route_key} для нового запуска.")
         state = self.capture.snapshot()
         if state["zone"] != selection[0]:
-            raise TestStopped("Зона сменилась. Выберите выход на новой карте.")
+            raise ZoneChanged("Зона сменилась. Выберите выход на новой карте.")
         if state["pos"] is None or not state["updated"] or time.time() - state["updated"] > latest:
             self.log.info("telemetry stale: pos=%s updated=%s now=%.3f max_age=%.2f",
                           state["pos"], state["updated"], time.time(), latest)
@@ -360,6 +436,12 @@ class NavigationTest:
                                "view_scale": .8 * projection.get("view_scale", 1.) + .2 * new_scale,
                                "view_angle": .8 * projection.get("view_angle", 0.) + .2 * new_angle}
         self.last_view_fit = now
+        if self.profiles and "offset" in self.projection:
+            try:
+                self.profiles.put(state["zone"], {key: self.projection[key] for key in
+                                  ("axes", "offset", "radius", "view_scale", "view_angle")})
+            except OSError as error:
+                self.log.warning("Could not save refined profile: %s", error)
         self.log.info("overlay refinement: scale=%.3f angle_deg=%.2f samples=%s",
                       self.projection["view_scale"], math.degrees(self.projection["view_angle"]),
                       len(self.view_samples))
@@ -370,6 +452,7 @@ class NavigationTest:
             raise TestStopped("Войдите в зону, затем нажмите F1 для калибровки.")
         movement.claim_game()
         self.manual_center = movement.client_center()
+        self.window_center = self.manual_center
         self.manual_zone = state["zone"]
         self.manual_samples.clear()
         self.manual_click = None
@@ -417,6 +500,12 @@ class NavigationTest:
             return
         with self.lock:
             self.projection = {"zone": self.manual_zone, "profile": settings, "origin": self.manual_center}
+        if self.profiles:
+            try:
+                self.profiles.put(self.manual_zone, {"profile": settings})
+            except OSError as error:
+                self.report(f"Калибровка применена, но профиль не записан: {error}")
+                return
         self.report(f"Ручная калибровка: {count} точек, ошибка {error:.0f} px. F1 — новый замер.")
 
     def pulse(self, selection, movement, offset, *, distance=PROBE_DISTANCE,
@@ -511,8 +600,12 @@ class NavigationTest:
         if self.manual:
             raise TestStopped("Управление персонажем доступно в start_test.bat.")
         with self.lock:
+            world_goal = self.world_goal
+        if world_goal:
+            self.drive_world(movement, world_goal)
+            return
+        with self.lock:
             selection = self.playback if self.recordings is not None else self.selection
-            saved_projection = self.projection
             if self.recordings is None:
                 self.projection = None
             self.cursor = None
@@ -522,6 +615,7 @@ class NavigationTest:
         if not selection:
             raise TestStopped("Сначала выберите выход в браузере.")
         movement.claim_game()
+        self.window_center = movement.client_center()
         state = self.telemetry(selection, movement, latest=10)
         zone = selection[0]
         if self.recordings is not None:
@@ -532,29 +626,8 @@ class NavigationTest:
                 raise TestStopped("К выбранному выходу пока нет записанной дороги.")
             if not route["in_corridor"]:
                 raise TestStopped("Подойдите к записанной дороге по пунктиру на карте, затем нажмите F2.")
-            profile = saved_projection.get("profile") if saved_projection and saved_projection["zone"] == zone else None
-            if not profile:
-                raise TestStopped("Сначала нажмите F1 и завершите калибровку по ручным кликам.")
-            sx = -profile["sx"] if profile["flip_x"] else profile["sx"]
-            sy = -profile["sy"] if profile["flip_y"] else profile["sy"]
-            angle = math.radians(profile["angle_z"])
-            sine, cosine = math.sin(angle), math.cos(angle)
-            direct = ((sx*cosine + profile["shear"]*sine, -sy*sine),
-                      (-sx*sine + profile["shear"]*cosine, -sy*cosine), -sx*sy)
-            right = invert_axes(direct, (CURSOR_RADIUS, 0))
-            down = invert_axes(direct, (0, CURSOR_RADIUS))
-            axes = right, down, right[0]*down[1] - right[1]*down[0]
-            center = profile["x"] / CURSOR_RADIUS, profile["y"] / CURSOR_RADIUS
-            with self.lock:
-                self.projection = saved_projection
-                if self.playback != selection:
-                    raise TestStopped("Цель изменилась. Нажмите F2 для нового запуска.")
-                self.playing_route = route
-            try:
-                self.follow_route(selection, movement, state, route, axes, center)
-            finally:
-                with self.lock:
-                    self.playing_route = None
+            axes, center = self.area_controls(selection, movement, automatic=False)
+            self.play_recorded(selection, movement, state, route, axes, center)
             return
         destination = selection[1]
         route = self.catalog.route_from_position(zone, state["pos"], destination)
@@ -581,6 +654,113 @@ class NavigationTest:
             }
         route = self.catalog.route_from_position(zone, state["pos"], destination)
         self.follow_route(selection, movement, state, route, axes, center)
+
+    def area_controls(self, selection, movement, automatic):
+        zone = selection[0]
+        projection = self.area_projection(zone)
+        if projection:
+            with self.lock:
+                self.projection = projection
+        if projection and "profile" in projection:
+            axes, center = profile_controls(projection["profile"])
+            return axes, center
+        if projection and "axes" in projection:
+            return projection["axes"], tuple(value / CURSOR_RADIUS for value in projection["offset"])
+        if not automatic:
+            raise TestStopped("В этой зоне ещё нет профиля. Нажмите F1 и завершите калибровку.")
+        self.report(f"Калибровка для зоны {zone}.")
+        read = lambda: self.telemetry(selection, movement, latest=10)
+        self.wait_for_still(read, read(), f"before calibration {zone}")
+        x = self.probe_axis(selection, movement, (CURSOR_RADIUS, 0), "X")
+        y = self.probe_axis(selection, movement, (0, CURSOR_RADIUS), "Y")
+        axes, center, _ = calibration_axes(*x, *y)
+        offset = [value * CURSOR_RADIUS for value in center]
+        data = {"axes": axes, "offset": offset, "radius": CURSOR_RADIUS}
+        self.profiles.put(zone, data)
+        with self.lock:
+            self.projection = {"zone": zone, **data,
+                               "origin": [a + b for a, b in zip(self.window_center, offset)]}
+        self.view_samples.clear()
+        self.last_view_fit = 0.
+        return axes, center
+
+    def play_recorded(self, selection, movement, state, route, axes, center):
+        with self.lock:
+            if self.playback != selection:
+                raise TestStopped("Цель изменилась. Нажмите F2 для нового запуска.")
+            self.playing_route = route
+        try:
+            self.follow_route(selection, movement, state, route, axes, center)
+        finally:
+            movement.release()
+            with self.lock:
+                self.playing_route = None
+
+    def drive_world(self, movement, goal):
+        if self.recordings.snapshot(None)[1]:
+            raise TestStopped("Сначала завершите запись клавишей F4.")
+        movement.claim_game()
+        self.window_center = movement.client_center()
+        with self.lock:
+            self.world_running = True
+        selection = None
+        try:
+            while True:
+                state = self.capture.snapshot()
+                zone = state["zone"]
+                itinerary = self.atlas.plan(zone, state["pos"], goal)
+                if not itinerary:
+                    self.report(f"Целевая зона достигнута: {self.catalog.zone_names.get(goal, goal)}.")
+                    return
+                leg = itinerary[0]
+                selection = zone, leg["exit"]
+                with self.lock:
+                    if self.world_goal != goal:
+                        raise TestStopped("Мировая цель изменилась. Нажмите F2.")
+                    self.playback = selection
+                self.telemetry(selection, movement, latest=10)
+                axes, center = self.area_controls(selection, movement, automatic=True)
+                state = self.telemetry(selection, movement, latest=10)
+                route = self.recordings.plan(zone, state["pos"], leg["exit"])
+                if not route or route["entry_offset"] > 18:
+                    raise TestStopped("Подойдите к записанной дороге и нажмите F2.")
+                if not route["in_corridor"]:
+                    route = {**route, "points": [state["pos"], *route["points"]], "approaches": [],
+                             "segment_widths": [route["width"], *route["segment_widths"]]}
+                try:
+                    self.play_recorded(selection, movement, state, route, axes, center)
+                    self.cross_portal(movement, selection, leg, axes, center)
+                except ZoneChanged:
+                    movement.release()
+                arrived = self.capture.snapshot()["zone"]
+                if arrived != leg["to_zone"]:
+                    raise TestStopped(f"Ожидалась зона {leg['to_zone']}, получена {arrived}. Проверьте переход.")
+                self.report(f"Переход подтверждён: {self.catalog.zone_names.get(arrived, arrived)}.")
+        finally:
+            movement.release()
+            with self.lock:
+                self.world_running = False
+                if self.playback == selection:
+                    self.playback = None
+
+    def cross_portal(self, movement, selection, leg, axes, center):
+        self.report(f"Ожидаем переход в {self.catalog.zone_names.get(leg['to_zone'], leg['to_zone'])}.")
+        goal = next((entry["pos"] for entry in self.catalog.load(selection[0])["exits"]
+                     if entry["id"] == leg["exit"]), None)
+        if goal is None:
+            raise TestStopped("Этот выход отсутствует в текущей версии дампа.")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            state = self.telemetry(selection, movement, latest=10)
+            distance = math.dist(state["pos"], goal)
+            if distance > 22:
+                raise TestStopped("Выход вне записанного подхода. Пройдите переход вручную и нажмите F2.")
+            if distance <= .8:
+                self.stopped.wait(.10)
+            else:
+                self.pulse(selection, movement, cursor_direction(axes, center, state["pos"], goal),
+                           distance=max(.3, min(1., distance - .4)), latest=10, label="portal approach")
+        raise TestStopped("Join не пришёл. Пройдите переход вручную и нажмите F2.")
 
     def follow_route(self, selection, movement, state, route, axes, center):
         zone = selection[0]

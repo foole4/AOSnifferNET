@@ -10,7 +10,7 @@
 <body>
   <header>
     <div><h1>Albion Road Radar</h1><p id="zone">Ожидаем данные зоны</p></div>
-    <button id="fit" type="button">Вся карта</button>
+    <div><a class="nav-link" href="/world.html">Мировая карта</a> <button id="fit" type="button">Вся карта</button></div>
   </header>
   <main>
     <section class="map" aria-label="Карта дорог">
@@ -32,6 +32,11 @@
       <p id="record-status" role="status" hidden></p>
       <p id="route-status" role="status"></p>
       <p id="test-status" role="status" hidden></p>
+      <section id="saved-roads" hidden>
+        <h2>Сохранённые дороги</h2>
+        <div id="roads-list"></div>
+        <p id="roads-status" role="status"></p>
+      </section>
       <hr>
       <h2>Позиция</h2>
       <p id="position">—</p>

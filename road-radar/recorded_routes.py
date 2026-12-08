@@ -19,6 +19,7 @@ class RecordedRoutes:
             self.routes[self.key((zone, source, destination))] = self.oriented(route, source, destination)
         self.networks = {}
         self.last_plan = None
+        self.revision = 0
         self.active = None
         self.status = ""
 
@@ -35,13 +36,46 @@ class RecordedRoutes:
 
     def persist(self, key, route):
         routes = {**self.routes, key: route}
+        if route is None:
+            del routes[key]
         if self.path:
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text(json.dumps(routes, ensure_ascii=False), encoding="utf-8")
             temporary.replace(self.path)
         self.routes = routes
+        self.revision += 1
         self.networks.clear()
         self.last_plan = None
+
+    def all_roads(self, zone=None, geometry=False):
+        with self.lock:
+            result = []
+            for key, route in self.routes.items():
+                area, source, destination = json.loads(key)
+                if zone is None or zone == area:
+                    entry = {"zone": area, "from": source, "to": destination, "width": route["width"],
+                             "name": route.get("name", ""), "distance": route["distance"]}
+                    if geometry:
+                        entry["points"] = route["points"]
+                    result.append(entry)
+            return result
+
+    def edit(self, zone, source, destination, *, width=None, name=None, delete=False):
+        with self.lock:
+            if self.active:
+                raise ValueError("Сначала завершите запись клавишей F4.")
+            key = self.key((zone, source, destination))
+            route = self.routes.get(key)
+            if not route:
+                raise ValueError("Записанная дорога отсутствует.")
+            if delete:
+                self.persist(key, None)
+                return
+            if type(width) not in (int, float) or not 2 <= width <= 30:
+                raise ValueError("Ширина должна быть от 2 до 30.")
+            if not isinstance(name, str) or len(name) > 64:
+                raise ValueError("Название должно содержать не более 64 символов.")
+            self.persist(key, {**route, "width": width, "name": name.strip()})
 
     def select(self, selection):
         with self.lock:
@@ -118,11 +152,12 @@ class RecordedRoutes:
             self.status = "Запись не сохранена: конец не рядом с выбранным выходом «Куда»."
             return
         selection = data["selection"]
-        route = {"points": points, "width": selection[3],
+        key = self.key(selection)
+        route = {"points": points, "width": selection[3], "name": self.routes.get(key, {}).get("name", ""),
                  "distance": round(sum(math.dist(a, b) for a, b in zip(points, points[1:]))),
                  "approaches": []}
         try:
-            self.persist(self.key(selection), self.oriented(route, selection[1], selection[2]))
+            self.persist(key, self.oriented(route, selection[1], selection[2]))
         except OSError as error:
             self.status = f"Не удалось записать маршрут: {error}"
             return

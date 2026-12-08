@@ -10,3 +10,8 @@ __pycache__/
 
 /recorded-routes.json
 /recorded-routes.tmp
+
+/world-links.json
+/world-links.tmp
+/zone-profiles.json
+/zone-profiles.tmp

@@ -7,6 +7,8 @@ let map = null;
 let zone = null;
 let player = null;
 let walked = [];
+let savedRoads = [];
+let roadsVersion = "";
 let route = null;
 let routeVersion = 0;
 let routeUpdates = Promise.resolve();
@@ -65,6 +67,7 @@ function draw() {
   for (const [a, b] of map.edges) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2);
   for (const [a, b] of map.joins) line([map.nodes[a], map.nodes[b]], "#b4a17b", 2, [2, 2]);
   for (const segment of walked) line(segment, "#4bdccd", 4);
+  for (const road of savedRoads) line(road.points, "#8ccdc955", Math.max(1, road.width * scale));
   for (const exit of map.exits) {
     if (exit.approach) line([exit.pos, exit.approach.point], "#ffd796", 1.5, [4, 4]);
   }
@@ -98,7 +101,7 @@ function draw() {
     ctx.lineTo(x, y + 7); ctx.lineTo(x - 7, y);
     ctx.fill();
     ctx.font = "12px system-ui";
-    ctx.fillText(String(index + 1), x + 10, y - 7);
+    ctx.fillText(String(index + 1) + (exit.to_name ? " · " + exit.to_name : ""), x + 10, y - 7);
   });
   if (player) {
     ctx.beginPath();
@@ -186,6 +189,60 @@ async function selectPlayback() {
   }
 }
 
+async function refreshRoads() {
+  const requestZone = zone;
+  const roads = await api("/api/recorded/list");
+  if (zone !== requestZone) return;
+  savedRoads = roads;
+  const list = byId("roads-list");
+  list.replaceChildren();
+  if (!roads.length) list.textContent = "В этой зоне пока нет записей.";
+  const exitNumber = (id) => (map?.exits.findIndex((exit) => exit.id === id) ?? -1) + 1 || id;
+  for (const road of roads) {
+    const row = document.createElement("form");
+    row.className = "road-row";
+    const title = document.createElement("strong");
+    title.textContent = "Выход " + exitNumber(road.from) + " ↔ " + exitNumber(road.to) + " · " + road.distance + " ед.";
+    const name = document.createElement("input");
+    name.value = road.name;
+    name.placeholder = "Название дороги";
+    name.maxLength = 64;
+    name.setAttribute("aria-label", "Название дороги");
+    const width = document.createElement("input");
+    width.type = "number";
+    width.min = 2;
+    width.max = 30;
+    width.value = road.width;
+    width.setAttribute("aria-label", "Ширина дороги");
+    const save = document.createElement("button");
+    save.textContent = "Сохранить";
+    const erase = document.createElement("button");
+    erase.type = "button";
+    erase.textContent = "Удалить";
+    async function edit(deleting) {
+      if (deleting && !confirm("Удалить эту записанную дорогу?")) return;
+      try {
+        const response = await fetch("/api/recorded/edit", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ zone: road.zone, from: road.from, to: road.to,
+            width: Number(width.value), name: name.value, delete: deleting }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error ?? response.statusText);
+        byId("roads-status").textContent = deleting ? "Дорога удалена." : "Дорога обновлена.";
+        await refreshRoads();
+        draw();
+      } catch (error) {
+        byId("roads-status").textContent = error.message;
+      }
+    }
+    row.addEventListener("submit", (event) => { event.preventDefault(); edit(false); });
+    erase.addEventListener("click", () => edit(true));
+    row.append(title, name, width, save, erase);
+    list.append(row);
+  }
+}
+
 canvas.addEventListener("wheel", (event) => {
   event.preventDefault();
   const next = Math.min(30, Math.max(0.02, scale * Math.exp(-event.deltaY * 0.001)));
@@ -237,6 +294,7 @@ async function poll() {
       byId("record-status").hidden = false;
       byId("playback-label").hidden = false;
       byId("playback-status").hidden = false;
+      byId("saved-roads").hidden = false;
       byId("test-status").hidden = false;
       byId("route-instructions").textContent =
         "Для записи выберите «Откуда» и «Куда», затем нажмите F4. Для забега выберите отдельную цель и нажмите F2.";
@@ -257,6 +315,7 @@ async function poll() {
     if (state.zone && zone !== state.zone) {
       zone = state.zone;
       map = null;
+      savedRoads = [];
       route = null;
       byId("route-status").textContent = "";
       for (const select of [from, to, playback]) select.replaceChildren(new Option("Выход", ""));
@@ -267,7 +326,7 @@ async function poll() {
         for (const select of [from, to, ...(recorded ? [playback] : [])]) {
           map.exits.forEach((exit, index) => {
             const label = exit.dungeon ? "Вход в подземелье" : "Выход";
-            select.add(new Option(`${label} ${index + 1}`, exit.id));
+            select.add(new Option(`${label} ${index + 1}` + (exit.to_name ? " → " + exit.to_name : ""), exit.id));
           });
         }
         if (recorded) {
@@ -294,6 +353,11 @@ async function poll() {
           "До цели по записи: " + test.route.distance + " ед.") : "";
         playback.disabled = test.recording;
         for (const control of [from, to, byId("route-width")]) control.disabled = test.recording;
+        const revision = zone + "/" + test.roads_revision;
+        if (zone && map && roadsVersion !== revision && !test.recording) {
+          await refreshRoads();
+          roadsVersion = revision;
+        }
       }
     }
     draw();
