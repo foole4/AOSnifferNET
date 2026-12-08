@@ -82,8 +82,18 @@ class WindowsMovement:
         self.window = window
 
     def require_focus(self):
-        if self.user.GetForegroundWindow() != self.window:
+        if not self.has_focus():
             raise TestStopped("Окно Albion Online потеряло фокус. ПКМ отпущена.")
+
+    def has_focus(self):
+        return bool(self.window and self.user.GetForegroundWindow() == self.window)
+
+    def manual_cursor(self):
+        if self.has_focus() and self.user.GetAsyncKeyState(2) & 0x8000:
+            point = wintypes.POINT()
+            if self.user.GetCursorPos(ctypes.byref(point)):
+                return point.x, point.y
+        return None
 
     def client_center(self, dx=0, dy=0):
         self.require_focus()

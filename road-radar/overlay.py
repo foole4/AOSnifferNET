@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from calibration import GuidedCalibration
-from navigation_test import invert_axes
+from navigation_test import projection_vector
 
 PROFILE = Path(__file__).with_name("overlay-settings.json")
 TRANSPARENT = "#ff00ff"
@@ -356,9 +356,7 @@ class Overlay:
         if player:
             if self.calibrating and self.show_roads.get() and self.state.get("map"):
                 self.draw_roads(self.state["map"], lambda point: project(point, player, origin, self.settings))
-            for item in self.state.get("objects", ()):
-                color = "#ff825f" if item["kind"] == "mob" else "#9fff62"
-                self.dot(project(item["pos"], player, origin, self.settings), color, 5)
+            self.draw_objects(lambda point: project(point, player, origin, self.settings))
             route = self.state.get("route")
             if route and not self.calibrating:
                 self.draw_route(route, lambda point: project(point, player, origin, self.settings))
@@ -382,16 +380,21 @@ class Overlay:
 
             def transform(point):
                 displacement = tuple(b - a for a, b in zip(player, point))
-                aim = invert_axes(projection["axes"], displacement)
-                return tuple(pixel + value * projection["radius"] for pixel, value in zip(origin, aim))
+                return tuple(pixel + value for pixel, value in zip(origin, projection_vector(projection, displacement)))
 
             if self.state.get("map"):
                 self.draw_roads(self.state["map"], transform)
             if test.get("route"):
                 self.draw_route(test["route"], transform)
+            self.draw_objects(transform, radius=9)
             self.dot(origin, "#56ebff", 7)
         if test.get("cursor"):
             self.dot(test["cursor"], "#ff70e0", 6)
+
+    def draw_objects(self, transform, radius=5):
+        for item in self.state.get("objects", ()):
+            color = "#ff825f" if item["kind"] == "mob" else "#9fff62"
+            self.dot(transform(item["pos"]), color, radius)
 
     def draw_roads(self, zone_map, transform):
         if "error" in zone_map:

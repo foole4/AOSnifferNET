@@ -101,7 +101,7 @@ class Capture:
                             self.route = None
                         self.objects.clear()
                         self.moves.clear()
-                        self.state.update(zone=zone, pos=pos, updated=time.time(), status="Join")
+                        self.state.update(zone=zone, pos=pos, target=None, updated=time.time(), status="Join")
                 else:
                     print("[radar] Join: missing zone", flush=True)
             elif event == "Move" and kind == "onRequest":
@@ -109,7 +109,8 @@ class Capture:
                     now = time.time()
                     target = data.get("target")
                     with self.lock:
-                        self.state.update(pos=pos, updated=now, status="Move")
+                        self.state.update(pos=pos, target=target if valid_point(target) else None,
+                                          updated=now, status="Move")
                         self.moves.append({"time": now, "pos": pos,
                                            "target": target if valid_point(target) else None})
                 else:
@@ -220,6 +221,7 @@ def main():
     parser.add_argument("--overlay", choices=("calibrate", "route"))
     parser.add_argument("--test-walk", action="store_true")
     parser.add_argument("--test-hold", action="store_true")
+    parser.add_argument("--test-manual", action="store_true")
     args = parser.parse_args()
     if args.test_walk and not args.demo and sys.platform != "win32":
         parser.error("The movement test requires Windows.")
@@ -233,7 +235,8 @@ def main():
         parser.error("Pass the path to AOSnifferNET.exe using --sniffer.")
     catalog = MapCatalog(args.data)
     capture = Capture()
-    navigation_test = NavigationTest(catalog, capture, hold=args.test_hold) if args.test_walk else None
+    navigation_test = (NavigationTest(catalog, capture, hold=args.test_hold, manual=args.test_manual)
+                       if args.test_walk else None)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(catalog, capture, navigation_test)) as server:
         child = None
         overlay = None

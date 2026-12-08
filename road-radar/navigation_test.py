@@ -1,7 +1,9 @@
 import math
 import logging
+from collections import deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from statistics import median
 import threading
 import time
 
@@ -52,6 +54,14 @@ def invert_axes(axes, displacement):
     x, y = displacement
     return ((x * down[1] - y * down[0]) / determinant,
             (y * right[0] - x * right[1]) / determinant)
+
+
+def projection_vector(projection, displacement):
+    x, y = invert_axes(projection["axes"], displacement)
+    angle = projection.get("view_angle", 0.)
+    scale = projection["radius"] * projection.get("view_scale", 1.)
+    return ((x * math.cos(angle) - y * math.sin(angle)) * scale,
+            (x * math.sin(angle) + y * math.cos(angle)) * scale)
 
 
 def cursor_direction(axes, center, position, waypoint, correction=0):
@@ -106,17 +116,24 @@ class RouteFollower:
 
 
 class NavigationTest:
-    def __init__(self, catalog, capture, hold=False):
+    def __init__(self, catalog, capture, hold=False, manual=False):
         self.catalog = catalog
         self.capture = capture
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.selection = None
-        self.status = "Выберите один выход. F1 в игре — запуск/стоп."
+        self.status = ("Ручной режим. F1 в игре — калибровка." if manual else
+                       "Выберите один выход. F1 в игре — запуск/стоп.")
         self.route = None
         self.hold = hold
+        self.manual = manual
         self.projection = None
         self.cursor = None
+        self.view_samples = deque(maxlen=12)
+        self.last_view_fit = 0.
+        self.manual_click = None
+        self.manual_button = False
+        self.manual_target = None
         self.log = logging.Logger("road-radar.navigation")
         self.log.addHandler(logging.NullHandler())
 
@@ -141,9 +158,10 @@ class NavigationTest:
 
     def snapshot(self, zone):
         with self.lock:
-            if not self.selection or self.selection[0] != zone:
+            if not self.manual and (not self.selection or self.selection[0] != zone):
                 return {"route": None, "status": self.status, "destination": ""}
-            return {"route": self.route, "status": self.status, "destination": self.selection[1],
+            return {"route": self.route, "status": self.status,
+                    "destination": self.selection[1] if self.selection else "",
                     "projection": self.projection if self.projection and self.projection["zone"] == zone else None,
                     "cursor": self.cursor}
 
@@ -160,7 +178,7 @@ class NavigationTest:
             raise TestStopped("Остановлено.")
         movement.require_focus()
         with self.lock:
-            if selection != self.selection:
+            if not self.manual and selection != self.selection:
                 raise TestStopped("Выбран другой выход. Нажмите F1 для нового запуска.")
         state = self.capture.snapshot()
         if state["zone"] != selection[0]:
@@ -171,24 +189,92 @@ class NavigationTest:
             raise TestStopped("Нет свежих координат. Пройдите немного вручную и запустите снова.")
         return state
 
+    def refine_view(self, state, cursor):
+        projection = self.projection
+        target = state.get("target")
+        if not projection or projection["zone"] != state["zone"] or not target:
+            return
+        displacement = tuple(t - p for p, t in zip(state["pos"], target))
+        dx, dy = invert_axes(projection["axes"], displacement)
+        expected_x, expected_y = dx * projection["radius"], dy * projection["radius"]
+        actual_x, actual_y = (b - a for a, b in zip(projection["origin"], cursor))
+        predicted = math.hypot(expected_x, expected_y)
+        actual = math.hypot(actual_x, actual_y)
+        if not (20 <= predicted <= 260 and 20 <= actual <= 260):
+            return
+        scale = actual / predicted
+        angle = math.atan2(expected_x * actual_y - expected_y * actual_x,
+                           expected_x * actual_x + expected_y * actual_y)
+        if not (.65 <= scale <= 1.45 and abs(angle) <= math.radians(25)):
+            return
+        self.view_samples.append((scale, angle, expected_x / predicted, expected_y / predicted))
+        now = time.monotonic()
+        if len(self.view_samples) < 6 or now - self.last_view_fit < 2:
+            return
+        if not any(abs(x * v - y * u) > .5 for _, _, x, y in self.view_samples
+                   for _, _, u, v in self.view_samples):
+            return
+        new_scale = median(item[0] for item in self.view_samples)
+        new_angle = median(item[1] for item in self.view_samples)
+        if (median(abs(item[0] - new_scale) for item in self.view_samples) > .12
+                or median(abs(item[1] - new_angle) for item in self.view_samples) > math.radians(7)):
+            return
+        with self.lock:
+            self.projection = {**projection,
+                               "view_scale": .8 * projection.get("view_scale", 1.) + .2 * new_scale,
+                               "view_angle": .8 * projection.get("view_angle", 0.) + .2 * new_angle}
+        self.last_view_fit = now
+        self.log.info("overlay refinement: scale=%.3f angle_deg=%.2f samples=%s",
+                      self.projection["view_scale"], math.degrees(self.projection["view_angle"]),
+                      len(self.view_samples))
+
+    def observe_manual(self, movement):
+        state = self.capture.snapshot()
+        if (not self.projection or self.projection["zone"] != state["zone"]
+                or not movement.has_focus()):
+            self.manual_click = None
+            self.manual_button = False
+            return
+        cursor = movement.manual_cursor()
+        if cursor and not self.manual_button:
+            self.manual_click = (time.time(), cursor, self.manual_target, state["zone"])
+        self.manual_button = cursor is not None
+        self.manual_target = state.get("target")
+        if self.manual_click:
+            clicked, cursor, old_target, zone = self.manual_click
+            updated = state.get("updated") or 0
+            if zone != state["zone"] or time.time() - clicked > .30:
+                self.manual_click = None
+            elif clicked - .032 <= updated <= clicked + .25 and state.get("target") != old_target:
+                self.refine_view(state, cursor)
+                self.manual_click = None
+
     def pulse(self, selection, movement, offset, *, distance=PROBE_DISTANCE,
               settle=.12, latest=10, label="calibration", wait_until_still=False, hold=False):
         start = self.telemetry(selection, movement, latest=latest)
         end = start
+        view_sample = None
         began = time.monotonic()
         samples = [(start["updated"], start["pos"])]
         self.log.info("%s pulse requested: offset_px=%s start=%s distance_limit=%.2f",
                       label, offset, start["pos"], distance)
 
         def read_sample():
+            nonlocal view_sample
             state = self.telemetry(selection, movement, latest=latest)
             sample = (state["updated"], state["pos"])
             if sample != samples[-1]:
                 samples.append(sample)
+            if (view_sample is None and state["updated"] > start["updated"]
+                    and state["updated"] >= issued and state.get("target")
+                    and state["target"] != start.get("target")):
+                view_sample = state
             return state
 
         try:
+            issued = time.time()
             movement.steer(*offset)
+            cursor = movement.cursor
             pressed = time.monotonic()
             with self.lock:
                 self.cursor = movement.cursor
@@ -217,6 +303,8 @@ class NavigationTest:
                           "samples_(unix_time,pos)=%s",
                           label, end["pos"], math.dist(start["pos"], end["pos"]),
                           1000 * (time.monotonic() - began), samples)
+        if view_sample and cursor and label.startswith("route"):
+            self.refine_view(view_sample, cursor)
         return start["pos"], end["pos"]
 
     def wait_for_still(self, read_sample, end, label):
@@ -253,17 +341,27 @@ class NavigationTest:
             selection = self.selection
             self.projection = None
             self.cursor = None
+        self.view_samples.clear()
+        self.last_view_fit = 0.
+        self.manual_click = None
+        self.manual_button = False
+        if self.manual:
+            selection = (self.capture.snapshot()["zone"], None)
+            if not selection[0]:
+                raise TestStopped("Войдите в зону, затем нажмите F1 для калибровки.")
         self.log.info("F1 start: selection=%s", selection)
         if not selection:
             raise TestStopped("Сначала выберите выход в браузере.")
         movement.claim_game()
         state = self.telemetry(selection, movement, latest=10)
         zone, destination = selection
-        route = self.catalog.route_from_position(zone, state["pos"], destination)
-        self.log.info("route before probes: zone=%s exit=%s route=%s", zone, destination, route)
-        if math.dist(state["pos"], route["approaches"][1][-1]) <= ARRIVAL_RADIUS:
-            self.report("Персонаж уже у выбранного выхода.", route)
-            return
+        route = None
+        if not self.manual:
+            route = self.catalog.route_from_position(zone, state["pos"], destination)
+            self.log.info("route before probes: zone=%s exit=%s route=%s", zone, destination, route)
+            if math.dist(state["pos"], route["approaches"][1][-1]) <= ARRIVAL_RADIUS:
+                self.report("Персонаж уже у выбранного выхода.", route)
+                return
         self.report("Калибровка ПКМ: короткие пробы вправо, влево, вниз и вверх.", route)
         self.wait_for_still(lambda: self.telemetry(selection, movement, latest=10),
                             self.telemetry(selection, movement, latest=10), "before calibration")
@@ -275,12 +373,15 @@ class NavigationTest:
                       *axes, tuple(value * CURSOR_RADIUS for value in center), disagreement)
         state = self.telemetry(selection, movement)
         with self.lock:
-            if selection != self.selection:
+            if not self.manual and selection != self.selection:
                 raise TestStopped("Цель сменилась во время калибровки.")
             self.projection = {
                 "zone": zone, "axes": axes, "radius": CURSOR_RADIUS,
                 "origin": [client_x + center[0] * CURSOR_RADIUS, client_y + center[1] * CURSOR_RADIUS],
             }
+        if self.manual:
+            self.report("Ручное движение. Для повторной калибровки нажмите F1.")
+            return
         route = self.catalog.route_from_position(zone, state["pos"], destination)
         follower = RouteFollower(route)
         self.log.info("route after probes: waypoints=%s", follower.points)
@@ -390,6 +491,8 @@ class NavigationTest:
                             self.report(str(error))
                         finally:
                             movement.release()
+                    elif self.manual:
+                        self.observe_manual(movement)
         except OSError as error:
             self.report(str(error))
         except Exception:
